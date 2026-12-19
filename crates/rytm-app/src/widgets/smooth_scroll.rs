@@ -7,7 +7,19 @@ use iced::keyboard;
 use iced::mouse;
 use iced::window;
 use iced::{Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
+
+static SMOOTH_ENABLED: AtomicBool = AtomicBool::new(true);
+static SMOOTH_SPEED_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+static SMOOTH_DAMPING_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
+
+/// Updates live global smooth-scroll preferences without recreating any widget tree.
+pub fn configure(enabled: bool, speed: f32, damping: f32) {
+    SMOOTH_ENABLED.store(enabled, Ordering::Relaxed);
+    SMOOTH_SPEED_BITS.store(speed.clamp(0.4, 2.5).to_bits(), Ordering::Relaxed);
+    SMOOTH_DAMPING_BITS.store(damping.clamp(0.4, 2.5).to_bits(), Ordering::Relaxed);
+}
 
 /// Axis handled by a [`SmoothScroll`] wrapper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,7 +200,21 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SmoothScroll<'a, Message>
                 if !cursor.is_over(bounds) {
                     return;
                 }
+                if !SMOOTH_ENABLED.load(Ordering::Relaxed) {
+                    self.inner.as_widget_mut().update(
+                        &mut tree.children[0],
+                        event,
+                        layout,
+                        cursor,
+                        renderer,
+                        clipboard,
+                        shell,
+                        viewport,
+                    );
+                    return;
+                }
 
+                let speed = f32::from_bits(SMOOTH_SPEED_BITS.load(Ordering::Relaxed));
                 let (raw_x, raw_y, is_pixels) = match *delta {
                     mouse::ScrollDelta::Lines { x, y } => (x, y, false),
                     mouse::ScrollDelta::Pixels { x, y } => (x, y, true),
@@ -205,7 +231,11 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SmoothScroll<'a, Message>
                             } else {
                                 raw_x
                             };
-                            let scale = if is_pixels { 1.0 } else { LINE_STEP_H_PX };
+                            let scale = if is_pixels {
+                                1.0
+                            } else {
+                                LINE_STEP_H_PX * speed
+                            };
                             state.rem_x = (state.rem_x + dx * scale).clamp(-MAX_QUEUED_PX, MAX_QUEUED_PX);
                             state.is_pixel_input = is_pixels;
                             state.last_cursor = cursor.position();
@@ -234,7 +264,11 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SmoothScroll<'a, Message>
                             );
                             true
                         } else if raw_y.abs() > 0.0 {
-                            let scale = if is_pixels { 1.0 } else { LINE_STEP_V_PX };
+                            let scale = if is_pixels {
+                                1.0
+                            } else {
+                                LINE_STEP_V_PX * speed
+                            };
                             state.rem_y = (state.rem_y + raw_y * scale).clamp(-MAX_QUEUED_PX, MAX_QUEUED_PX);
                             state.is_pixel_input = is_pixels;
                             state.last_cursor = cursor.position();
@@ -281,10 +315,11 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SmoothScroll<'a, Message>
                         .clamp(0.001, 0.05);
                     state.last_frame = Some(*now);
 
+                    let damp_mult = f32::from_bits(SMOOTH_DAMPING_BITS.load(Ordering::Relaxed));
                     let damp = if state.is_pixel_input {
-                        DAMPING_TRACKPAD
+                        DAMPING_TRACKPAD * damp_mult
                     } else {
-                        DAMPING_WHEEL
+                        DAMPING_WHEEL * damp_mult
                     };
                     let k = 1.0 - (-damp * dt).exp();
 

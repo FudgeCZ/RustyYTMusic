@@ -52,20 +52,22 @@ pub fn view<'a>(
         "Discover trending mixes, hits, and new releases"
     };
 
-    let mut header_col = column![
-        column![
-            text(greeting)
-                .size(32)
-                .font(theme::font_bold())
-                .color(TEXT_PRIMARY),
-            text(subtitle_hint)
-                .size(12.5)
-                .font(theme::font_regular())
-                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.62)),
-        ]
-        .spacing(4),
-    ]
-    .spacing(16);
+    let mut header_col = column![].spacing(16);
+    if app.settings.show_home_greeting {
+        header_col = header_col.push(
+            column![
+                text(greeting)
+                    .size(32)
+                    .font(theme::font_bold())
+                    .color(TEXT_PRIMARY),
+                text(subtitle_hint)
+                    .size(12.5)
+                    .font(theme::font_regular())
+                    .color(Color::from_rgba(1.0, 1.0, 1.0, 0.62)),
+            ]
+            .spacing(4),
+        );
+    }
 
     if !feed.mood_chips.is_empty() {
         let mut chips = row![
@@ -101,23 +103,27 @@ pub fn view<'a>(
     }
 
     // ---- Compact Spotify-style 2x3 Quick Jump Grid inside the hero ----
-    let quick_tiles = build_quick_jump_tiles(app, feed, is_cs);
-    if !quick_tiles.is_empty() {
-        let mut row1 = row![].spacing(10).width(Length::Fill);
-        let mut row2 = row![].spacing(10).width(Length::Fill);
-        for (i, tile) in quick_tiles.into_iter().take(6).enumerate() {
-            if i < 3 {
-                row1 = row1.push(tile);
-            } else {
-                row2 = row2.push(tile);
+    if app.settings.show_home_quick_grid {
+        let quick_tiles = build_quick_jump_tiles(app, feed, is_cs);
+        if !quick_tiles.is_empty() {
+            let mut row1 = row![].spacing(10).width(Length::Fill);
+            let mut row2 = row![].spacing(10).width(Length::Fill);
+            for (i, tile) in quick_tiles.into_iter().take(6).enumerate() {
+                if i < 3 {
+                    row1 = row1.push(tile);
+                } else {
+                    row2 = row2.push(tile);
+                }
             }
+            let mut grid = column![row1].spacing(10).width(Length::Fill);
+            if app.play_history.len()
+                + feed.sections.iter().map(|sec| sec.cards.len()).sum::<usize>()
+                >= 4
+            {
+                grid = grid.push(row2);
+            }
+            header_col = header_col.push(grid);
         }
-        let mut grid = column![row1].spacing(10).width(Length::Fill);
-        if app.play_history.len() + feed.sections.iter().map(|sec| sec.cards.len()).sum::<usize>() >= 4
-        {
-            grid = grid.push(row2);
-        }
-        header_col = header_col.push(grid);
     }
 
     let hero = container(header_col)
@@ -642,7 +648,11 @@ pub fn media_card_view<'a>(app: &'a App, card: &'a MediaCard) -> Element<'a, Mes
     let pal = app.palette();
     let pad = app.settings.ui_density.card_pad();
     let is_artist = card.kind == MediaCardKind::Artist;
-    let radius = if is_artist { 78.0 } else { pal.art_radius };
+    let radius = if is_artist && app.settings.show_artist_circular_art {
+        78.0
+    } else {
+        pal.art_radius
+    };
 
     let thumb_art: Element<'_, Message> = card
         .thumbnail_url
@@ -744,37 +754,39 @@ pub fn media_card_view<'a>(app: &'a App, card: &'a MediaCard) -> Element<'a, Mes
             }),
     ];
 
-    if let Some(badge) = kind_label {
-        art_stack = art_stack.push(
-            container(
+    if app.settings.show_card_type_badges {
+        if let Some(badge) = kind_label {
+            art_stack = art_stack.push(
                 container(
-                    text(badge)
-                        .size(9.0)
-                        .font(theme::font_bold())
-                        .color(Color::WHITE),
+                    container(
+                        text(badge)
+                            .size(9.0)
+                            .font(theme::font_bold())
+                            .color(Color::WHITE),
+                    )
+                    .padding([2, 6])
+                    .style(|_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.68))),
+                        border: Border {
+                            radius: Radius::from(5.0),
+                            width: 1.0,
+                            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                        },
+                        ..Default::default()
+                    }),
                 )
-                .padding([2, 6])
-                .style(|_| container::Style {
-                    background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.68))),
-                    border: Border {
-                        radius: Radius::from(5.0),
-                        width: 1.0,
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
-                    },
-                    ..Default::default()
+                .width(Length::Fixed(156.0))
+                .height(Length::Fixed(156.0))
+                .align_x(Alignment::Start)
+                .align_y(Alignment::End)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 9.0,
+                    left: 8.0,
                 }),
-            )
-            .width(Length::Fixed(156.0))
-            .height(Length::Fixed(156.0))
-            .align_x(Alignment::Start)
-            .align_y(Alignment::End)
-            .padding(Padding {
-                top: 0.0,
-                right: 0.0,
-                bottom: 9.0,
-                left: 8.0,
-            }),
-        );
+            );
+        }
     }
 
     let thumb: Element<'_, Message> = art_stack

@@ -111,6 +111,7 @@ enum StepAction {
     LyricsFull,
     SettingsAppearance,
     SettingsLayout,
+    SettingsAnimations,
     SettingsAudio,
     SettingsLyrics,
     PopoverDsp,
@@ -164,6 +165,7 @@ impl SelfTestRunner {
             TestStep { name: "15_lyrics_full", wait: Duration::from_millis(900), action: StepAction::LyricsFull },
             TestStep { name: "16_settings_appearance", wait: Duration::from_millis(500), action: StepAction::SettingsAppearance },
             TestStep { name: "17_settings_layout", wait: Duration::from_millis(500), action: StepAction::SettingsLayout },
+            TestStep { name: "17b_settings_animations", wait: Duration::from_millis(500), action: StepAction::SettingsAnimations },
             TestStep { name: "18_settings_audio", wait: Duration::from_millis(500), action: StepAction::SettingsAudio },
             TestStep { name: "19_settings_lyrics", wait: Duration::from_millis(500), action: StepAction::SettingsLyrics },
             TestStep { name: "20_popover_dsp", wait: Duration::from_millis(500), action: StepAction::PopoverDsp },
@@ -429,6 +431,11 @@ pub fn tick(app: &mut App) -> Task<Message> {
                     app.now_playing_open = false;
                     app.route = Route::Settings;
                     app.settings_cat = SettingsCategory::Layout;
+                }
+                StepAction::SettingsAnimations => {
+                    app.now_playing_open = false;
+                    app.route = Route::Settings;
+                    app.settings_cat = SettingsCategory::Animations;
                 }
                 StepAction::SettingsAudio => {
                     app.now_playing_open = false;

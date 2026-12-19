@@ -109,7 +109,16 @@ impl AnimState {
         1.0 - (1.0 - t).powi(3)
     }
 
-    pub fn step(&mut self, dt_secs: f32, speed: f32, enabled: bool, crossfade_bg: bool, playing: bool) {
+    pub fn step(
+        &mut self,
+        dt_secs: f32,
+        speed: f32,
+        enabled: bool,
+        crossfade_bg: bool,
+        playing: bool,
+        lyrics_spring_speed: f32,
+        lyrics_crossfade_enabled: bool,
+    ) {
         if !enabled {
             self.snap_all();
             return;
@@ -144,7 +153,7 @@ impl AnimState {
         // Critically damped spring physics for ultra-fluid Apple Music-style lyrics centering!
         // Zero harsh velocity kick on line transition, silky deceleration onto dead-center.
         if self.lyrics_scroll_active {
-            let omega = 9.2_f32;
+            let omega = 9.2_f32 * lyrics_spring_speed.clamp(0.4, 2.2);
             let disp = self.lyrics_scroll_y - self.lyrics_scroll_target_y;
             let exp = (-omega * dt).exp();
             let temp = (self.lyrics_scroll_vel + omega * disp) * dt;
@@ -162,8 +171,13 @@ impl AnimState {
 
         // Linear progress for lyric cross-fade (~0.38s), eased via `eased_lyric_transition()`
         if self.lyrics_line_ease < 1.0 {
-            self.lyrics_line_ease = (self.lyrics_line_ease + dt / 0.38).min(1.0);
-            if self.lyrics_line_ease >= 0.998 {
+            if lyrics_crossfade_enabled {
+                self.lyrics_line_ease = (self.lyrics_line_ease + dt / 0.38).min(1.0);
+                if self.lyrics_line_ease >= 0.998 {
+                    self.lyrics_line_ease = 1.0;
+                    self.prev_active_lyric_idx = None;
+                }
+            } else {
                 self.lyrics_line_ease = 1.0;
                 self.prev_active_lyric_idx = None;
             }

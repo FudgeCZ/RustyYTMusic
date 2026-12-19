@@ -271,7 +271,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                             width: if active_strength > 0.01 { 1.0 } else { 0.0 },
                             radius: Radius::from(16.0),
                         },
-                        shadow: if active_strength > 0.01 {
+                        shadow: if active_strength > 0.01 && app.settings.lyrics_glow_enabled {
                             Shadow {
                                 color: Color::from_rgba(
                                     m3_prim.r,

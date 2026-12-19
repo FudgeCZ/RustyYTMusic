@@ -154,6 +154,7 @@ pub fn view<'a>(app: &'a App, feed: &'a HomeFeed, loading: bool) -> Element<'a, 
     }
 
     // ---- Featured Spotlight Banner (#1 New Release / Top Card) ----
+    if app.settings.show_explore_spotlight {
     if let Some(spotlight_card) = feed
         .sections
         .iter()
@@ -284,6 +285,7 @@ pub fn view<'a>(app: &'a App, feed: &'a HomeFeed, loading: bool) -> Element<'a, 
         });
 
         body = body.push(spotlight);
+    }
     }
 
     // ---- Sections: Horizontal Carousels & Ranked Chart Tracks ----

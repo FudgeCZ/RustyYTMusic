@@ -206,14 +206,25 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
         if app.settings.visualizer_bars_enabled {
             let is_playing = app.playback_state == PlaybackState::Playing;
+            let viz_accent = match app.settings.visualizer_color_mode {
+                rytm_core::VisualizerColorMode::AppAccent => pal.accent,
+                _ => pal.m3.primary,
+            };
             left_stack = left_stack.push(
                 SpectrumStrip::new(
                     app.spectrum_bands,
                     app.spectrum_peaks,
-                    pal.m3.primary,
+                    viz_accent,
                     is_playing,
                     420.0,
-                    36.0,
+                    app.settings.visualizer_height.clamp(20, 76) as f32,
+                )
+                .with_config(
+                    app.settings.visualizer_style,
+                    app.settings.visualizer_color_mode,
+                    app.settings.visualizer_bar_count,
+                    app.settings.visualizer_sensitivity,
+                    app.settings.visualizer_peak_caps,
                 )
                 .view(),
             );
@@ -392,6 +403,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .height(Length::Fill)
                     .style(move |_| container::Style {
                         background: Some(scrim_bg),
+                        ..Default::default()
+                    }),
+                container(space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(
+                            0.0,
+                            0.0,
+                            0.0,
+                            ((1.0 - app.settings.backdrop_brightness.clamp(0.25, 1.0)) * 0.72)
+                                .clamp(0.0, 0.58),
+                        ))),
                         ..Default::default()
                     }),
                 foreground,
@@ -973,7 +997,7 @@ fn lyrics_tab(app: &App) -> Element<'_, Message> {
                             width: if active_strength > 0.01 { 1.0 } else { 0.0 },
                             radius: Radius::from(14.0),
                         },
-                        shadow: if active_strength > 0.01 {
+                        shadow: if active_strength > 0.01 && app.settings.lyrics_glow_enabled {
                             Shadow {
                                 color: Color::from_rgba(
                                     m3_prim.r,

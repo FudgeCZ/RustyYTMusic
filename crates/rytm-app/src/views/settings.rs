@@ -209,6 +209,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 ),
                 setting_slider(
                     pal.accent,
+                    format!("Now Playing Backdrop Brightness ({}%)", (s.backdrop_brightness * 100.0).round() as u32),
+                    0.25_f32..=1.0_f32,
+                    s.backdrop_brightness,
+                    0.05_f32,
+                    Message::SetBackdropBrightness,
+                ),
+                setting_slider(
+                    pal.accent,
                     format!("Card Corner Radius ({:.0} px)", s.card_corner_radius),
                     0.0_f32..=20.0_f32,
                     s.card_corner_radius,
@@ -264,6 +272,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 setting_toggle(pal.accent, "Show Queue button", s.show_btn_queue, Message::ToggleShowBtnQueue),
                 setting_toggle(pal.accent, "Show Mini-Player button", s.show_btn_mini, Message::ToggleShowBtnMini),
                 rule::horizontal(1).style(theme::hairline_rule_style),
+                text("Home & Explore").size(12).font(theme::font_semibold()).color(TEXT_SECONDARY),
+                setting_toggle(pal.accent, "Show personalized greeting hero on Home", s.show_home_greeting, Message::ToggleShowHomeGreeting),
+                setting_toggle(pal.accent, "Show 2×3 Quick Jump grid on Home", s.show_home_quick_grid, Message::ToggleShowHomeQuickGrid),
+                setting_toggle(pal.accent, "Show type badges on cards (VIDEO / ALBUM / SINGLE / EP)", s.show_card_type_badges, Message::ToggleShowCardTypeBadges),
+                setting_toggle(pal.accent, "Circular covers for Artist cards", s.show_artist_circular_art, Message::ToggleShowArtistCircularArt),
+                setting_toggle(pal.accent, "Show Featured Release spotlight on Explore", s.show_explore_spotlight, Message::ToggleShowExploreSpotlight),
+                setting_toggle(pal.accent, "Show hover timestamp tooltip on seekbar", s.show_seekbar_tooltip, Message::ToggleShowSeekbarTooltip),
+                rule::horizontal(1).style(theme::hairline_rule_style),
                 text("Track Lists").size(12).font(theme::font_semibold()).color(TEXT_SECONDARY),
                 setting_toggle(pal.accent, "Show track durations", s.show_track_durations, Message::ToggleShowTrackDurations),
                 setting_toggle(pal.accent, "Show explicit badges", s.show_explicit_badges, Message::ToggleShowExplicitBadges),
@@ -272,14 +288,141 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ));
     }
 
-    // ---- 3. ANIMATIONS & MOTION ----
+    // ---- 3. ANIMATIONS, VISUALIZER & SMOOTH SCROLL ----
     if show(
         SettingsCategory::Animations,
-        "animation motion reduce speed crossfade ambient breathing album art visualizer eq bars smooth slide",
+        "animation motion reduce speed crossfade ambient breathing album art visualizer eq spectrum bars mirror wave blocks rainbow sensitivity peak decay player bar smooth scroll inertia damping",
     ) {
+        let mut style_row = row![
+            text("Visualizer Style").size(13).color(TEXT_SECONDARY),
+            space::horizontal(),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for st in rytm_core::VisualizerStyle::all() {
+            style_row = style_row.push(pill_choice(
+                pal.accent,
+                s.visualizer_style == *st,
+                st.label(),
+                Message::SetVisualizerStyle(*st),
+            ));
+        }
+
+        let mut color_row = row![
+            text("Visualizer Color").size(13).color(TEXT_SECONDARY),
+            space::horizontal(),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for cm in rytm_core::VisualizerColorMode::all() {
+            color_row = color_row.push(pill_choice(
+                pal.accent,
+                s.visualizer_color_mode == *cm,
+                cm.label(),
+                Message::SetVisualizerColorMode(*cm),
+            ));
+        }
+
+        // Live preview spectrum (shows gentle demo curve when idle/paused so users see changes instantly!)
+        let is_playing = app.playback_state == rytm_audio::PlaybackState::Playing;
+        let has_signal = app.spectrum_bands.iter().any(|&v| v > 0.03);
+        let preview_bands: [f32; rytm_audio::SPECTRUM_BANDS] = if is_playing && has_signal {
+            app.spectrum_bands
+        } else {
+            std::array::from_fn(|i| {
+                let x = i as f32 / (rytm_audio::SPECTRUM_BANDS - 1) as f32;
+                (0.22 + 0.52 * (x * std::f32::consts::PI).sin() * (0.65 + 0.35 * (x * 11.0).cos())).clamp(0.12, 0.92)
+            })
+        };
+        let preview_peaks: [f32; rytm_audio::SPECTRUM_BANDS] = if is_playing && has_signal {
+            app.spectrum_peaks
+        } else {
+            std::array::from_fn(|i| (preview_bands[i] + 0.14).min(0.98))
+        };
+        let viz_accent = match s.visualizer_color_mode {
+            rytm_core::VisualizerColorMode::AppAccent => pal.accent,
+            _ => pal.m3.primary,
+        };
+        let preview_box = container(
+            crate::widgets::SpectrumStrip::new(
+                preview_bands,
+                preview_peaks,
+                viz_accent,
+                true,
+                460.0,
+                s.visualizer_height.clamp(24, 72) as f32,
+            )
+            .with_config(
+                s.visualizer_style,
+                s.visualizer_color_mode,
+                s.visualizer_bar_count,
+                s.visualizer_sensitivity,
+                s.visualizer_peak_caps,
+            )
+            .view(),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding([14, 16])
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
+            border: iced::Border {
+                color: iced::Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                width: 1.0,
+                radius: iced::border::Radius::from(12.0),
+            },
+            ..Default::default()
+        });
+
         body = body.push(section_card(
             pal,
-            t.animations,
+            "Equalizer Visualizer (Live FFT)",
+            column![
+                setting_toggle(pal.accent, "Enable real-time FFT spectrum & active EQ bars", s.visualizer_bars_enabled, Message::ToggleVisualizerBars),
+                preview_box,
+                style_row,
+                color_row,
+                setting_slider(
+                    pal.accent,
+                    format!("Bar Count / Density ({})", s.visualizer_bar_count),
+                    12.0_f32..=48.0_f32,
+                    s.visualizer_bar_count as f32,
+                    4.0_f32,
+                    |v| Message::SetVisualizerBarCount(v.round() as u16),
+                ),
+                setting_slider(
+                    pal.accent,
+                    format!("Visualizer Height ({} px)", s.visualizer_height),
+                    24.0_f32..=72.0_f32,
+                    s.visualizer_height as f32,
+                    4.0_f32,
+                    |v| Message::SetVisualizerHeight(v.round() as u16),
+                ),
+                setting_slider(
+                    pal.accent,
+                    format!("Sensitivity / Gain ({:.1}×)", s.visualizer_sensitivity),
+                    0.5_f32..=2.5_f32,
+                    s.visualizer_sensitivity,
+                    0.1_f32,
+                    Message::SetVisualizerSensitivity,
+                ),
+                setting_toggle(pal.accent, "Show floating peak-hold caps", s.visualizer_peak_caps, Message::ToggleVisualizerPeakCaps),
+                setting_slider(
+                    pal.accent,
+                    format!("Peak Fall Speed ({:.2})", s.visualizer_peak_decay),
+                    0.2_f32..=1.2_f32,
+                    s.visualizer_peak_decay,
+                    0.05_f32,
+                    Message::SetVisualizerPeakDecay,
+                ),
+                setting_toggle(pal.accent, "Also show mini spectrum strip inside bottom player bar", s.visualizer_show_in_player_bar, Message::ToggleVisualizerPlayerBar),
+            ]
+            .spacing(12),
+        ));
+
+        body = body.push(section_card(
+            pal,
+            "Animations & Smooth Scrolling",
             column![
                 setting_toggle(pal.accent, "Enable smooth UI animations (disable to Reduce Motion)", s.animations_enabled, Message::ToggleAnimationsEnabled),
                 setting_slider(
@@ -292,7 +435,24 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 ),
                 setting_toggle(pal.accent, "Smooth ambient background color crossfade on track change", s.ambient_color_crossfade, Message::ToggleAmbientCrossfade),
                 setting_toggle(pal.accent, "Subtle album art breathing glow in Now Playing", s.album_art_breathing, Message::ToggleArtBreathing),
-                setting_toggle(pal.accent, "Animated equalizer bars on active playing track", s.visualizer_bars_enabled, Message::ToggleVisualizerBars),
+                rule::horizontal(1).style(theme::hairline_rule_style),
+                setting_toggle(pal.accent, "Smooth inertia scrolling everywhere (mouse wheel & trackpad)", s.smooth_scroll_enabled, Message::ToggleSmoothScroll),
+                setting_slider(
+                    pal.accent,
+                    format!("Scroll Speed ({:.1}×)", s.smooth_scroll_speed),
+                    0.5_f32..=2.0_f32,
+                    s.smooth_scroll_speed,
+                    0.1_f32,
+                    Message::SetSmoothScrollSpeed,
+                ),
+                setting_slider(
+                    pal.accent,
+                    format!("Scroll Snappiness ({:.1}×)", s.smooth_scroll_damping),
+                    0.5_f32..=2.0_f32,
+                    s.smooth_scroll_damping,
+                    0.1_f32,
+                    Message::SetSmoothScrollDamping,
+                ),
             ]
             .spacing(12),
         ));
@@ -391,7 +551,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 setting_toggle(pal.accent, "Autoplay Radio when queue ends", s.autoplay_radio, Message::ToggleAutoplayRadio),
                 setting_toggle(pal.accent, "Auto-managed yt-dlp Fallback (fixes HTTP 403 PO-token gates)", s.yt_dlp_fallback, Message::ToggleYtDlpFallback),
                 rule::horizontal(1).style(theme::hairline_rule_style),
-                setting_toggle(pal.accent, "5-Band Equalizer", s.eq.enabled, Message::ToggleEq),
+                row![
+                    text("5-Band Equalizer").size(13).font(theme::font_semibold()).color(TEXT_PRIMARY),
+                    space::horizontal(),
+                    button(text("Reset Flat").size(11.5).font(theme::font_medium()).color(TEXT_SECONDARY))
+                        .on_press(Message::ResetEqFlat)
+                        .style(theme::secondary_button_style)
+                        .padding([4, 11]),
+                    toggler(s.eq.enabled)
+                        .on_toggle(Message::ToggleEq)
+                        .style(theme::accent_toggler_style(pal.accent)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
                 crate::widgets::smooth_h(
                     scrollable(preset_row)
                         .style(theme::subtle_scrollable_style)
@@ -453,6 +625,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     Message::SetLyricsPastDimOpacity,
                 ),
                 setting_toggle(pal.accent, "Show timestamps next to synced lines", s.lyrics_show_timestamps, Message::ToggleLyricsShowTimestamps),
+                rule::horizontal(1).style(theme::hairline_rule_style),
+                setting_toggle(pal.accent, "Active lyric glow halo", s.lyrics_glow_enabled, Message::ToggleLyricsGlow),
+                setting_toggle(pal.accent, "Smooth cross-fade between lyric lines", s.lyrics_crossfade_enabled, Message::ToggleLyricsCrossfade),
+                setting_slider(
+                    pal.accent,
+                    format!("Lyrics Spring Speed ({:.1}×)", s.lyrics_spring_speed),
+                    0.5_f32..=2.0_f32,
+                    s.lyrics_spring_speed,
+                    0.1_f32,
+                    Message::SetLyricsSpringSpeed,
+                ),
             ]
             .spacing(12),
         ));
@@ -484,6 +667,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 rule::horizontal(1).style(theme::hairline_rule_style),
                 setting_toggle(pal.accent, format!("FluentFlyout HTTP Bridge (127.0.0.1:{})", s.bridge_port), s.bridge_enabled, Message::ToggleBridgeEnabled),
                 setting_toggle(pal.accent, "Also bind Pear/th-ch compat port (26538)", s.pear_compat_bridge, Message::TogglePearCompat),
+                rule::horizontal(1).style(theme::hairline_rule_style),
+                setting_toggle(pal.accent, "Automatically download updates from GitHub Releases", s.auto_update_enabled, Message::ToggleAutoUpdate),
+                setting_toggle(pal.accent, "Enable in-app keyboard shortcuts (Space, Arrows, M, L, Ctrl+K)", s.keyboard_shortcuts_enabled, Message::ToggleKeyboardShortcuts),
                 text("Global Hotkeys: Ctrl+Alt+P (Play/Pause) • Ctrl+Alt+←/→ (Prev/Next) • Ctrl+Alt+L (Like) • Ctrl+Alt+M (Mini-Player)")
                     .size(11)
                     .color(TEXT_MUTED),

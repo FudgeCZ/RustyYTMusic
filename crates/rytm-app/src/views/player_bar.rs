@@ -200,7 +200,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         .align_x(Alignment::End)
                         .width(Length::Fixed(36.0)),
                     SeekBar::new(progress, Color::WHITE, 18.0, Message::SeekRatio)
-                        .with_duration(app.duration_ms)
+                        .with_duration(if app.settings.show_seekbar_tooltip {
+                            app.duration_ms
+                        } else {
+                            0
+                        })
                         .view(),
                     text(format_duration_ms(app.duration_ms))
                         .size(11)
@@ -371,7 +375,44 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(Length::Fixed(78.0));
 
-    let content: Element<'_, Message> = if app.settings.full_width_top_progress {
+    let content: Element<'_, Message> = if app.settings.visualizer_show_in_player_bar
+        && app.settings.visualizer_bars_enabled
+    {
+        let viz_accent = match app.settings.visualizer_color_mode {
+            rytm_core::VisualizerColorMode::AppAccent => pal.accent,
+            _ => pal.m3.primary,
+        };
+        let mini_viz = crate::widgets::SpectrumStrip::new(
+            app.spectrum_bands,
+            app.spectrum_peaks,
+            viz_accent,
+            app.playback_state == PlaybackState::Playing,
+            180.0,
+            18.0,
+        )
+        .with_config(
+            app.settings.visualizer_style,
+            app.settings.visualizer_color_mode,
+            app.settings.visualizer_bar_count.min(24),
+            app.settings.visualizer_sensitivity,
+            false,
+        )
+        .view();
+        if app.settings.full_width_top_progress {
+            column![
+                SeekBar::new(progress, pal.accent, 6.0, Message::SeekRatio).view(),
+                container(mini_viz).width(Length::Fill).align_x(Alignment::Center),
+                bar_row,
+            ]
+            .into()
+        } else {
+            column![
+                container(mini_viz).width(Length::Fill).align_x(Alignment::Center),
+                bar_row,
+            ]
+            .into()
+        }
+    } else if app.settings.full_width_top_progress {
         column![
             SeekBar::new(progress, pal.accent, 6.0, Message::SeekRatio).view(),
             bar_row,

@@ -150,6 +150,11 @@ impl App {
         let paths = AppPaths::init().expect("Failed to initialize AppPaths");
         let db = Database::open(&paths.db_file).expect("Failed to open SQLite DB");
         let settings = db.load_settings();
+        crate::widgets::smooth_scroll::configure(
+            settings.smooth_scroll_enabled,
+            settings.smooth_scroll_speed,
+            settings.smooth_scroll_damping,
+        );
 
         let saved_cookie = load_encrypted_cookie(&paths.auth_file).ok().flatten();
         let client = InnertubeClient::new(saved_cookie.clone()).expect("HTTP client init failed");
@@ -317,7 +322,7 @@ impl App {
             tasks.push(app.enqueue_artwork_downloads(hist_urls));
         }
 
-        if app.self_test.is_none() {
+        if app.self_test.is_none() && app.settings.auto_update_enabled {
             tasks.push(Self::check_updates_task(app.paths.root.clone()));
         }
 
@@ -468,6 +473,8 @@ impl App {
                     self.settings.animations_enabled,
                     self.settings.ambient_color_crossfade,
                     self.playback_state == PlaybackState::Playing,
+                    self.settings.lyrics_spring_speed,
+                    self.settings.lyrics_crossfade_enabled,
                 );
                 // Refresh live FFT spectrum bands & smooth peak-hold decay
                 let live = self.audio.spectrum_snapshot();
@@ -490,7 +497,8 @@ impl App {
                     if self.spectrum_bands[i] >= self.spectrum_peaks[i] {
                         self.spectrum_peaks[i] = self.spectrum_bands[i];
                     } else {
-                        self.spectrum_peaks[i] = (self.spectrum_peaks[i] - dt_clamped * 0.52).max(0.0);
+                        let decay = self.settings.visualizer_peak_decay.clamp(0.15, 1.5);
+                        self.spectrum_peaks[i] = (self.spectrum_peaks[i] - dt_clamped * decay).max(0.0);
                     }
                 }
                 if self.anim.now_playing_target == 0.0 && self.anim.now_playing_open_t <= 0.004 {
@@ -1869,6 +1877,143 @@ impl App {
                 let _ = self.db.save_settings(&self.settings);
                 Task::none()
             }
+            Message::SetVisualizerStyle(style) => {
+                self.settings.visualizer_style = style;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetVisualizerColorMode(mode) => {
+                self.settings.visualizer_color_mode = mode;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetVisualizerBarCount(count) => {
+                self.settings.visualizer_bar_count = count.clamp(12, 48);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetVisualizerHeight(h) => {
+                self.settings.visualizer_height = h.clamp(24, 72);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetVisualizerSensitivity(sens) => {
+                self.settings.visualizer_sensitivity = sens.clamp(0.5, 2.5);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleVisualizerPeakCaps(on) => {
+                self.settings.visualizer_peak_caps = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetVisualizerPeakDecay(decay) => {
+                self.settings.visualizer_peak_decay = decay.clamp(0.2, 1.2);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleVisualizerPlayerBar(on) => {
+                self.settings.visualizer_show_in_player_bar = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleSmoothScroll(on) => {
+                self.settings.smooth_scroll_enabled = on;
+                crate::widgets::smooth_scroll::configure(
+                    self.settings.smooth_scroll_enabled,
+                    self.settings.smooth_scroll_speed,
+                    self.settings.smooth_scroll_damping,
+                );
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetSmoothScrollSpeed(speed) => {
+                self.settings.smooth_scroll_speed = speed.clamp(0.5, 2.0);
+                crate::widgets::smooth_scroll::configure(
+                    self.settings.smooth_scroll_enabled,
+                    self.settings.smooth_scroll_speed,
+                    self.settings.smooth_scroll_damping,
+                );
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetSmoothScrollDamping(damping) => {
+                self.settings.smooth_scroll_damping = damping.clamp(0.5, 2.0);
+                crate::widgets::smooth_scroll::configure(
+                    self.settings.smooth_scroll_enabled,
+                    self.settings.smooth_scroll_speed,
+                    self.settings.smooth_scroll_damping,
+                );
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetBackdropBrightness(b) => {
+                self.settings.backdrop_brightness = b.clamp(0.25, 1.0);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowHomeGreeting(on) => {
+                self.settings.show_home_greeting = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowHomeQuickGrid(on) => {
+                self.settings.show_home_quick_grid = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowCardTypeBadges(on) => {
+                self.settings.show_card_type_badges = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowArtistCircularArt(on) => {
+                self.settings.show_artist_circular_art = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowExploreSpotlight(on) => {
+                self.settings.show_explore_spotlight = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowSeekbarTooltip(on) => {
+                self.settings.show_seekbar_tooltip = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleLyricsGlow(on) => {
+                self.settings.lyrics_glow_enabled = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetLyricsSpringSpeed(speed) => {
+                self.settings.lyrics_spring_speed = speed.clamp(0.5, 2.0);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleLyricsCrossfade(on) => {
+                self.settings.lyrics_crossfade_enabled = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleAutoUpdate(on) => {
+                self.settings.auto_update_enabled = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleKeyboardShortcuts(on) => {
+                self.settings.keyboard_shortcuts_enabled = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ResetEqFlat => {
+                self.settings.eq.bands_db = [0.0; 5];
+                self.settings.eq.preset_name = "Flat".into();
+                self.audio.send(AudioCommand::SetEq(self.settings.eq.clone()));
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
             Message::ToggleGapless(on) => {
                 self.settings.gapless_enabled = on;
                 let _ = self.db.save_settings(&self.settings);
@@ -1949,6 +2094,11 @@ impl App {
                 {
                     Ok(loaded) => {
                         self.settings = loaded;
+                        crate::widgets::smooth_scroll::configure(
+                            self.settings.smooth_scroll_enabled,
+                            self.settings.smooth_scroll_speed,
+                            self.settings.smooth_scroll_damping,
+                        );
                         let _ = self.db.save_settings(&self.settings);
                         self.show_toast("Imported settings_export.json!".into());
                     }
@@ -1958,6 +2108,11 @@ impl App {
             }
             Message::ResetSettingsDefaults => {
                 self.settings = AppSettings::default();
+                crate::widgets::smooth_scroll::configure(
+                    self.settings.smooth_scroll_enabled,
+                    self.settings.smooth_scroll_speed,
+                    self.settings.smooth_scroll_damping,
+                );
                 let _ = self.db.save_settings(&self.settings);
                 self.show_toast("Settings reset to defaults".into());
                 Task::none()
@@ -2117,7 +2272,11 @@ impl App {
                 }
                 Task::none()
             }
-            Message::GlobalShortcut(action) => match action {
+            Message::GlobalShortcut(action) => {
+                if !self.settings.keyboard_shortcuts_enabled && !matches!(action, ShortcutAction::Escape) {
+                    return Task::none();
+                }
+                match action {
                 ShortcutAction::PlayPause => self.update(Message::TogglePlayPause),
                 ShortcutAction::PrevTrack => self.update(Message::PrevTrack),
                 ShortcutAction::NextTrack => self.update(Message::NextTrack),
@@ -2154,7 +2313,8 @@ impl App {
                         Task::none()
                     }
                 }
-            },
+            }
+            }
             Message::OpenUpdatePage(url) => {
                 let _ = std::process::Command::new("cmd")
                     .args(["/C", "start", "", &url])

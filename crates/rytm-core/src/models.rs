@@ -448,6 +448,59 @@ impl EqSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VisualizerStyle {
+    #[default]
+    Bars,
+    Mirror,
+    GlowWave,
+    Blocks,
+}
+
+impl VisualizerStyle {
+    pub fn all() -> &'static [Self] {
+        &[Self::Bars, Self::Mirror, Self::GlowWave, Self::Blocks]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bars => "Bars",
+            Self::Mirror => "Mirror",
+            Self::GlowWave => "Glow Wave",
+            Self::Blocks => "LED Blocks",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum VisualizerColorMode {
+    #[default]
+    AlbumAccent,
+    AppAccent,
+    Rainbow,
+    Monochrome,
+}
+
+impl VisualizerColorMode {
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::AlbumAccent,
+            Self::AppAccent,
+            Self::Rainbow,
+            Self::Monochrome,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AlbumAccent => "Album M3",
+            Self::AppAccent => "App Accent",
+            Self::Rainbow => "Rainbow",
+            Self::Monochrome => "White",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -460,6 +513,7 @@ pub struct AppSettings {
     pub art_corner_radius: f32,
     pub ui_density: UiDensity,
     pub language: AppLanguage,
+    pub backdrop_brightness: f32,
 
     // Layout & Bottom Bar
     pub sidebar_collapsed: bool,
@@ -472,13 +526,30 @@ pub struct AppSettings {
     pub show_btn_mini: bool,
     pub show_track_durations: bool,
     pub show_explicit_badges: bool,
+    pub show_home_greeting: bool,
+    pub show_home_quick_grid: bool,
+    pub show_card_type_badges: bool,
+    pub show_artist_circular_art: bool,
+    pub show_explore_spotlight: bool,
+    pub show_seekbar_tooltip: bool,
 
-    // Animations & Motion
+    // Animations, Visualizer & Smooth Scrolling
     pub animations_enabled: bool,
     pub animation_speed: f32,
     pub ambient_color_crossfade: bool,
     pub album_art_breathing: bool,
     pub visualizer_bars_enabled: bool,
+    pub visualizer_style: VisualizerStyle,
+    pub visualizer_color_mode: VisualizerColorMode,
+    pub visualizer_bar_count: u16,
+    pub visualizer_height: u16,
+    pub visualizer_sensitivity: f32,
+    pub visualizer_peak_caps: bool,
+    pub visualizer_peak_decay: f32,
+    pub visualizer_show_in_player_bar: bool,
+    pub smooth_scroll_enabled: bool,
+    pub smooth_scroll_speed: f32,
+    pub smooth_scroll_damping: f32,
 
     // Audio & Playback
     pub volume: f32,
@@ -501,6 +572,9 @@ pub struct AppSettings {
     pub lyrics_global_offset_ms: i64,
     pub lyrics_past_dim_opacity: f32,
     pub lyrics_show_timestamps: bool,
+    pub lyrics_glow_enabled: bool,
+    pub lyrics_spring_speed: f32,
+    pub lyrics_crossfade_enabled: bool,
 
     // Windows & Integrations
     pub start_with_windows: bool,
@@ -511,6 +585,8 @@ pub struct AppSettings {
     pub bridge_enabled: bool,
     pub bridge_port: u16,
     pub pear_compat_bridge: bool,
+    pub auto_update_enabled: bool,
+    pub keyboard_shortcuts_enabled: bool,
 
     // Storage
     pub cache_max_mb: u64,
@@ -528,6 +604,7 @@ impl Default for AppSettings {
             art_corner_radius: 8.0,
             ui_density: UiDensity::Cozy,
             language: AppLanguage::English,
+            backdrop_brightness: 0.64,
 
             sidebar_collapsed: true, // Ultra-clean Spotify/YTM icon rail by default!
             right_panel_open: false, // Permanent right panel removed per design
@@ -539,12 +616,29 @@ impl Default for AppSettings {
             show_btn_mini: true,
             show_track_durations: true,
             show_explicit_badges: true,
+            show_home_greeting: true,
+            show_home_quick_grid: true,
+            show_card_type_badges: true,
+            show_artist_circular_art: true,
+            show_explore_spotlight: true,
+            show_seekbar_tooltip: true,
 
             animations_enabled: true,
             animation_speed: 1.0,
             ambient_color_crossfade: true,
             album_art_breathing: false,
             visualizer_bars_enabled: true,
+            visualizer_style: VisualizerStyle::Bars,
+            visualizer_color_mode: VisualizerColorMode::AlbumAccent,
+            visualizer_bar_count: 24,
+            visualizer_height: 36,
+            visualizer_sensitivity: 1.0,
+            visualizer_peak_caps: true,
+            visualizer_peak_decay: 0.52,
+            visualizer_show_in_player_bar: false,
+            smooth_scroll_enabled: true,
+            smooth_scroll_speed: 1.0,
+            smooth_scroll_damping: 1.0,
 
             volume: 0.85,
             muted: false,
@@ -565,6 +659,9 @@ impl Default for AppSettings {
             lyrics_global_offset_ms: 0,
             lyrics_past_dim_opacity: 0.36,
             lyrics_show_timestamps: false,
+            lyrics_glow_enabled: true,
+            lyrics_spring_speed: 1.0,
+            lyrics_crossfade_enabled: true,
 
             start_with_windows: false,
             start_minimized_to_tray: false,
@@ -574,6 +671,8 @@ impl Default for AppSettings {
             bridge_enabled: true,
             bridge_port: 26539,
             pear_compat_bridge: false,
+            auto_update_enabled: true,
+            keyboard_shortcuts_enabled: true,
 
             cache_max_mb: 2048,
             offline_dir: None,
