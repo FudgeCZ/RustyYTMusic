@@ -299,13 +299,7 @@ pub fn media_card_view<'a>(app: &'a App, card: &'a MediaCard) -> Element<'a, Mes
                 .into()
         })
         .unwrap_or_else(|| {
-            container(icons::disc(34.0, TEXT_MUTED))
-                .width(156)
-                .height(156)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(theme::art_placeholder_style)
-                .into()
+            crate::widgets::ShimmerBox::new(156.0, 156.0, pal.art_radius, app.anim.phase).view()
         });
 
     let btn_bg = app.card_accent_color(card.thumbnail_url.as_deref());

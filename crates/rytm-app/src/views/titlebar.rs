@@ -76,6 +76,7 @@ pub fn view<'a>(app: &'a App, main_id: window::Id) -> Element<'a, Message> {
         row![
             icons::search(15.0, TEXT_SECONDARY),
             text_input(s.search_placeholder, &app.search_query)
+                .id(crate::app::search_input_id())
                 .on_input(Message::SearchInputChanged)
                 .on_submit(Message::SearchSubmit)
                 .style(theme::inner_search_input_style)
@@ -230,6 +231,29 @@ pub fn view<'a>(app: &'a App, main_id: window::Id) -> Element<'a, Message> {
     )
     .on_press(Message::DragWindow(main_id));
 
+    let update_pill: Option<Element<'_, Message>> = app.ready_update.as_ref().map(|upd| {
+        button(
+            row![
+                icons::download(12.0, pal.m3.on_primary),
+                text(format!("Restart • v{}", upd.version))
+                    .size(11.5)
+                    .font(theme::font_semibold()),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::RestartToInstallUpdate)
+        .style(theme::pill_button_style(true, pal.accent))
+        .padding([4, 11])
+        .into()
+    });
+
+    let mut right_items = row![].spacing(8).align_y(Alignment::Center);
+    if let Some(pill) = update_pill {
+        right_items = right_items.push(pill);
+    }
+    right_items = right_items.push(account_btn).push(settings_btn);
+
     let bar = row![
         container(
             row![brand, row![nav_back, nav_fwd].spacing(6)]
@@ -249,11 +273,7 @@ pub fn view<'a>(app: &'a App, main_id: window::Id) -> Element<'a, Message> {
             .height(Length::Fill)
             .align_y(Alignment::Center),
         drag_right,
-        container(
-            row![account_btn, settings_btn]
-                .spacing(8)
-                .align_y(Alignment::Center),
-        )
+        container(right_items)
         .padding(Padding {
             top: 0.0,
             right: 8.0,

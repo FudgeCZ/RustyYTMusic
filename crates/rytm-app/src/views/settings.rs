@@ -572,28 +572,34 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 env!("CARGO_PKG_VERSION")
             )
         };
-        let update_action_row: Element<'_, Message> = if let Some(upd) = &app.available_update {
-            let dl = upd
-                .download_url
-                .clone()
-                .unwrap_or_else(|| upd.html_url.clone());
+        let update_action_row: Element<'_, Message> = if let Some(upd) = &app.ready_update {
             row![
                 button(text("Release Notes").size(12).color(TEXT_PRIMARY))
                     .on_press(Message::OpenUpdatePage(upd.html_url.clone()))
                     .style(theme::secondary_button_style)
                     .padding([6, 12]),
                 button(
-                    text(format!("Download v{}", upd.version))
-                        .size(12)
-                        .font(theme::font_semibold()),
+                    text(format!(
+                        "Restart & Install v{}{}",
+                        upd.version,
+                        if upd.sha256_verified { " ✓" } else { "" }
+                    ))
+                    .size(12)
+                    .font(theme::font_semibold()),
                 )
-                .on_press(Message::OpenUpdatePage(dl))
+                .on_press(Message::RestartToInstallUpdate)
                 .style(theme::pill_button_style(true, pal.accent))
                 .padding([6, 14]),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
             .into()
+        } else if let Some(url) = &app.available_update_url {
+            button(text("Open Release").size(12).font(theme::font_semibold()))
+                .on_press(Message::OpenUpdatePage(url.clone()))
+                .style(theme::pill_button_style(true, pal.accent))
+                .padding([6, 14])
+                .into()
         } else {
             button(
                 text(if app.update_checking {

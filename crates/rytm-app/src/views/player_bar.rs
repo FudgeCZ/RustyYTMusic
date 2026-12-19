@@ -199,7 +199,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         .color(TEXT_SECONDARY)
                         .align_x(Alignment::End)
                         .width(Length::Fixed(36.0)),
-                    SeekBar::new(progress, Color::WHITE, 14.0, Message::SeekRatio).view(),
+                    SeekBar::new(progress, Color::WHITE, 18.0, Message::SeekRatio)
+                        .with_duration(app.duration_ms)
+                        .view(),
                     text(format_duration_ms(app.duration_ms))
                         .size(11)
                         .font(theme::font_medium())

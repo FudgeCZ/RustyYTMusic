@@ -120,6 +120,23 @@ pub fn view(app: &App) -> Element<'_, Message> {
                             .into()
                     })
                     .unwrap_or_else(|| {
+                        if pl.id == "VLLM" {
+                            let handles: Vec<_> = app
+                                .liked_songs
+                                .iter()
+                                .filter_map(|t| {
+                                    t.thumbnail_url.as_ref().and_then(|u| app.art_cache.get(u).cloned())
+                                })
+                                .take(4)
+                                .collect();
+                            if handles.len() == 4 {
+                                return crate::views::playlist::build_collage_cover(
+                                    handles,
+                                    42.0,
+                                    pal.art_radius.min(10.0),
+                                );
+                            }
+                        }
                         container(icons::music_note(16.0, TEXT_SECONDARY))
                             .width(42)
                             .height(42)
@@ -310,6 +327,23 @@ pub fn view(app: &App) -> Element<'_, Message> {
                             .into()
                     })
                     .unwrap_or_else(|| {
+                        if pl.id == "VLLM" {
+                            let handles: Vec<_> = app
+                                .liked_songs
+                                .iter()
+                                .filter_map(|t| {
+                                    t.thumbnail_url.as_ref().and_then(|u| app.art_cache.get(u).cloned())
+                                })
+                                .take(4)
+                                .collect();
+                            if handles.len() == 4 {
+                                return crate::views::playlist::build_collage_cover(
+                                    handles,
+                                    42.0,
+                                    pal.art_radius.min(10.0),
+                                );
+                            }
+                        }
                         container(icons::music_note(16.0, TEXT_SECONDARY))
                             .width(42)
                             .height(42)

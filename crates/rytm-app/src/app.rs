@@ -1,13 +1,17 @@
 use crate::anim::AnimState;
 use crate::message::{
     ActivePopover, ContextMenuTarget, LibraryTab, Message, NowPlayingTab, PlaylistSort,
-    QueueFilterChip, ResolvedAudioReady, Route, SearchTab, SettingsCategory, UpdateInfo,
+    QueueFilterChip, ResolvedAudioReady, Route, SearchTab, SettingsCategory, ShortcutAction,
 };
 use crate::theme::{self, Palette, TEXT_PRIMARY, extract_dominant_color, parse_hex_color};
+use crate::updater::{AutoUpdateResult, ReadyUpdate};
 use crate::views;
+use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::widget::{button, column, container, image, operation, row, scrollable, stack, text};
-use iced::{Alignment, Background, Color, Element, Length, Size, Subscription, Task, Theme, window};
-use rytm_audio::{AudioCommand, AudioEngine, AudioEvent, AudioSourceSpec, PlaybackState};
+use iced::{Alignment, Background, Color, Element, Event, Length, Size, Subscription, Task, Theme, window};
+use rytm_audio::{
+    AudioCommand, AudioEngine, AudioEvent, AudioSourceSpec, PlaybackState, SPECTRUM_BANDS,
+};
 use rytm_core::{
     AccentMode, AccountInfo, AppPaths, AppSettings, ArtistDetail, Database, EqSettings, HomeFeed,
     LikeStatus, LyricsData, MediaCardKind, MusicVideoType, PlaybackQueue, PlaylistDetail,
@@ -32,6 +36,10 @@ pub fn np_lyrics_scroll_id() -> iced::widget::Id {
 
 pub fn full_lyrics_scroll_id() -> iced::widget::Id {
     iced::widget::Id::new("full_lyrics_scroll")
+}
+
+pub fn search_input_id() -> iced::widget::Id {
+    iced::widget::Id::new("top_search_input")
 }
 
 pub struct App {
@@ -88,9 +96,12 @@ pub struct App {
     pub offline_tracks: Vec<Track>,
     pub audio_cache_bytes: u64,
     pub manual_cookie_input: String,
-    pub available_update: Option<UpdateInfo>,
+    pub ready_update: Option<ReadyUpdate>,
+    pub available_update_url: Option<String>,
     pub update_checking: bool,
     pub update_status: String,
+    pub spectrum_bands: [f32; SPECTRUM_BANDS],
+    pub spectrum_peaks: [f32; SPECTRUM_BANDS],
     pub new_playlist_title: String,
 
     // Playback, Queue & Lyrics
@@ -238,9 +249,12 @@ impl App {
             offline_tracks,
             audio_cache_bytes,
             manual_cookie_input: String::new(),
-            available_update: None,
+            ready_update: None,
+            available_update_url: None,
             update_checking: false,
             update_status: String::new(),
+            spectrum_bands: [0.0; SPECTRUM_BANDS],
+            spectrum_peaks: [0.0; SPECTRUM_BANDS],
             new_playlist_title: String::new(),
             queue,
             playback_state: PlaybackState::Stopped,
@@ -292,7 +306,7 @@ impl App {
         }
 
         if app.self_test.is_none() {
-            tasks.push(Self::check_updates_task());
+            tasks.push(Self::check_updates_task(app.paths.root.clone()));
         }
 
         (app, Task::batch(tasks))
@@ -404,14 +418,19 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
+        let has_live_peaks = self.spectrum_peaks.iter().any(|&p| p > 0.008);
+        let has_shimmer = self.route == Route::Home && !self.home_feed.sections.is_empty() && !self.art_inflight.is_empty();
         let needs_60fps = self.settings.animations_enabled
             && (self.anim.is_transitioning()
+                || has_live_peaks
+                || has_shimmer
                 || (self.now_playing_open
                     && self.playback_state == PlaybackState::Playing
                     && (self.settings.album_art_breathing || self.settings.visualizer_bars_enabled)));
         let mut subs = vec![
             iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
             window::close_events().map(Message::WindowClosed),
+            iced::event::listen_with(handle_global_event),
         ];
         if needs_60fps {
             subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Message::AnimTick));
@@ -437,6 +456,30 @@ impl App {
                     self.settings.ambient_color_crossfade,
                     self.playback_state == PlaybackState::Playing,
                 );
+                // Refresh live FFT spectrum bands & smooth peak-hold decay
+                let live = self.audio.spectrum_snapshot();
+                let dt_clamped = dt.clamp(0.001, 0.08);
+                for i in 0..SPECTRUM_BANDS {
+                    let target = if self.playback_state == PlaybackState::Playing {
+                        live[i]
+                    } else {
+                        0.0
+                    };
+                    let cur = self.spectrum_bands[i];
+                    self.spectrum_bands[i] = if target > cur {
+                        cur + (target - cur) * 0.72
+                    } else {
+                        cur * (1.0 - (dt_clamped * 10.0).min(0.6))
+                    };
+                    if self.spectrum_bands[i] < 0.003 {
+                        self.spectrum_bands[i] = 0.0;
+                    }
+                    if self.spectrum_bands[i] >= self.spectrum_peaks[i] {
+                        self.spectrum_peaks[i] = self.spectrum_bands[i];
+                    } else {
+                        self.spectrum_peaks[i] = (self.spectrum_peaks[i] - dt_clamped * 0.52).max(0.0);
+                    }
+                }
                 if self.anim.now_playing_target == 0.0 && self.anim.now_playing_open_t <= 0.004 {
                     self.now_playing_open = false;
                 }
@@ -1234,10 +1277,37 @@ impl App {
                     .iter()
                     .filter_map(|t| t.thumbnail_url.clone())
                     .collect();
-                        if self.queue.needs_radio_refill() || self.queue.context_queue.is_empty() {
+                if self.queue.needs_radio_refill() || self.queue.context_queue.is_empty() {
                     self.queue.append_radio_tracks(tracks);
                 }
-                let mut follow_tasks = vec![self.enqueue_artwork_downloads(urls)];
+                let mut follow_tasks = vec![
+                    self.enqueue_artwork_downloads(urls),
+                    self.prefetch_upcoming_tracks(),
+                ];
+                // Auto-discover Song/Video counterpart if `next` didn't provide one
+                if let Some(cur) = self.queue.current.as_ref() {
+                    if cur.video_id == for_video_id && cur.counterpart_video_id.is_none() {
+                        let client = self.client.clone();
+                        let vid = cur.video_id.clone();
+                        let title = cur.title.clone();
+                        let artist = cur.artist_display();
+                        let is_video = cur.video_type == MusicVideoType::OmvVideo;
+                        follow_tasks.push(Task::perform(
+                            async move {
+                                let found = client
+                                    .find_counterpart_video_id(&title, &artist, &vid, is_video)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                found.map(|cid| Message::CounterpartFound {
+                                    for_video_id: vid,
+                                    counterpart_id: cid,
+                                })
+                            },
+                            |opt| opt.unwrap_or(Message::Tick),
+                        ));
+                    }
+                }
                 if let Some(rel_id) = related_browse_id {
                     self.related_loading = true;
                     let client = self.client.clone();
@@ -1256,6 +1326,17 @@ impl App {
                     self.related_loading = false;
                 }
                 Task::batch(follow_tasks)
+            }
+            Message::CounterpartFound {
+                for_video_id,
+                counterpart_id,
+            } => {
+                if let Some(cur) = self.queue.current.as_mut() {
+                    if cur.video_id == for_video_id && cur.counterpart_video_id.is_none() {
+                        cur.counterpart_video_id = Some(counterpart_id);
+                    }
+                }
+                Task::none()
             }
             Message::RelatedLoaded {
                 for_video_id,
@@ -1937,21 +2018,35 @@ impl App {
             Message::CheckForUpdates => {
                 self.update_checking = true;
                 self.update_status = "Checking GitHub Releases…".into();
-                Self::check_updates_task()
+                Self::check_updates_task(self.paths.root.clone())
             }
-            Message::UpdateCheckFinished(res) => {
+            Message::AutoUpdateChecked(res) => {
                 self.update_checking = false;
                 match res {
-                    Ok(Some(info)) => {
-                        let ver = info.version.clone();
-                        self.available_update = Some(info);
-                        self.update_status = format!("Update available: v{ver}");
+                    Ok(AutoUpdateResult::ReadyToInstall(ready)) => {
+                        let ver = ready.version.clone();
+                        let verified_tag = if ready.sha256_verified {
+                            " (SHA-256 verified)"
+                        } else {
+                            ""
+                        };
+                        self.ready_update = Some(ready);
+                        self.available_update_url = None;
+                        self.update_status = format!("Update v{ver} downloaded{verified_tag} — restart to install.");
                         self.show_toast(format!(
-                            "RustyYTMusic v{ver} is available! Check Settings → Updates."
+                            "Update v{ver} ready! Click 'Restart • v{ver}' in the top bar to install."
                         ));
                     }
-                    Ok(None) => {
-                        self.available_update = None;
+                    Ok(AutoUpdateResult::AvailableNoInstaller { version, html_url }) => {
+                        self.available_update_url = Some(html_url);
+                        self.update_status = format!("Update available: v{version}");
+                        self.show_toast(format!(
+                            "RustyYTMusic v{version} is available in Settings → Updates."
+                        ));
+                    }
+                    Ok(AutoUpdateResult::UpToDate) => {
+                        self.ready_update = None;
+                        self.available_update_url = None;
                         self.update_status = format!(
                             "You are up to date (v{}).",
                             env!("CARGO_PKG_VERSION")
@@ -1963,6 +2058,53 @@ impl App {
                 }
                 Task::none()
             }
+            Message::RestartToInstallUpdate => {
+                if let Some(upd) = &self.ready_update {
+                    match crate::updater::launch_installer_and_restart(&upd.installer_path) {
+                        Ok(()) => return iced::exit(),
+                        Err(e) => self.show_toast(format!("Could not launch updater: {e}")),
+                    }
+                }
+                Task::none()
+            }
+            Message::GlobalShortcut(action) => match action {
+                ShortcutAction::PlayPause => self.update(Message::TogglePlayPause),
+                ShortcutAction::PrevTrack => self.update(Message::PrevTrack),
+                ShortcutAction::NextTrack => self.update(Message::NextTrack),
+                ShortcutAction::SeekBack5s => {
+                    self.update(Message::SeekMs(self.position_ms.saturating_sub(5_000)))
+                }
+                ShortcutAction::SeekForward5s => {
+                    let target = (self.position_ms + 5_000).min(self.duration_ms.max(self.position_ms));
+                    self.update(Message::SeekMs(target))
+                }
+                ShortcutAction::VolumeUp => {
+                    self.update(Message::SetVolume((self.settings.volume + 0.05).clamp(0.0, 1.0)))
+                }
+                ShortcutAction::VolumeDown => {
+                    self.update(Message::SetVolume((self.settings.volume - 0.05).clamp(0.0, 1.0)))
+                }
+                ShortcutAction::ToggleMute => self.update(Message::ToggleMute),
+                ShortcutAction::ToggleLike => {
+                    if let Some(cur) = self.queue.current.clone() {
+                        self.update(Message::ToggleLike(cur))
+                    } else {
+                        Task::none()
+                    }
+                }
+                ShortcutAction::FocusSearch => operation::focus(search_input_id()),
+                ShortcutAction::Escape => {
+                    if self.context_menu.is_some() {
+                        self.update(Message::CloseContextMenu)
+                    } else if self.popover != ActivePopover::None {
+                        self.update(Message::SetPopover(ActivePopover::None))
+                    } else if self.now_playing_open {
+                        self.update(Message::CloseNowPlaying)
+                    } else {
+                        Task::none()
+                    }
+                }
+            },
             Message::OpenUpdatePage(url) => {
                 let _ = std::process::Command::new("cmd")
                     .args(["/C", "start", "", &url])
@@ -2071,63 +2213,57 @@ impl App {
         self.toast = Some((msg, Instant::now() + Duration::from_secs(4)));
     }
 
-    fn check_updates_task() -> Task<Message> {
+    fn check_updates_task(paths_root: std::path::PathBuf) -> Task<Message> {
         Task::perform(
-            async move {
-                let http = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(8))
-                    .user_agent(concat!("RustyYTMusic/", env!("CARGO_PKG_VERSION")))
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                let resp = http
-                    .get("https://api.github.com/repos/FudgeCZ/RustyYTMusic/releases/latest")
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if resp.status() == reqwest::StatusCode::NOT_FOUND {
-                    return Ok(None);
-                }
-                if !resp.status().is_success() {
-                    return Err(format!("GitHub returned HTTP {}", resp.status()));
-                }
-                let doc: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-                let tag = doc
-                    .get("tag_name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim_start_matches('v')
-                    .to_string();
-                if tag.is_empty() || !is_newer_version(&tag, env!("CARGO_PKG_VERSION")) {
-                    return Ok(None);
-                }
-                let html_url = doc
-                    .get("html_url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("https://github.com/FudgeCZ/RustyYTMusic/releases/latest")
-                    .to_string();
-                let download_url = doc
-                    .get("assets")
-                    .and_then(|v| v.as_array())
-                    .and_then(|assets| {
-                        assets.iter().find_map(|a| {
-                            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            if name.ends_with(".exe") && name.to_lowercase().contains("setup") {
-                                a.get("browser_download_url")
-                                    .and_then(|v| v.as_str())
-                                    .map(String::from)
-                            } else {
-                                None
-                            }
-                        })
-                    });
-                Ok(Some(UpdateInfo {
-                    version: tag,
-                    html_url,
-                    download_url,
-                }))
-            },
-            Message::UpdateCheckFinished,
+            async move { crate::updater::check_and_download_update(paths_root).await },
+            Message::AutoUpdateChecked,
         )
+    }
+
+    pub fn eq_three_bands(&self) -> [f32; 3] {
+        let b = &self.spectrum_bands;
+        let bass = (b[0] + b[1] + b[2] + b[3] + b[4] + b[5]) / 6.0;
+        let mid = (b[6] + b[7] + b[8] + b[9] + b[10] + b[11] + b[12] + b[13]) / 8.0;
+        let treble = (b[14] + b[15] + b[16] + b[17] + b[18] + b[19] + b[20] + b[21] + b[22] + b[23]) / 10.0;
+        [bass, mid, treble]
+    }
+
+    fn prefetch_upcoming_tracks(&mut self) -> Task<Message> {
+        let mut upcoming: Vec<Track> = Vec::with_capacity(2);
+        for t in self.queue.priority_queue.iter() {
+            if upcoming.len() < 2 {
+                upcoming.push(t.clone());
+            }
+        }
+        if upcoming.len() < 2 {
+            for t in self.queue.context_queue.iter() {
+                if upcoming.len() < 2 {
+                    upcoming.push(t.clone());
+                }
+            }
+        }
+        if upcoming.is_empty() {
+            return Task::none();
+        }
+        let urls: Vec<String> = upcoming
+            .iter()
+            .filter_map(|t| t.thumbnail_url.clone())
+            .collect();
+        let resolver = self.stream_resolver.clone();
+        let quality = self.settings.audio_quality;
+        let ids: Vec<String> = upcoming
+            .into_iter()
+            .filter(|t| self.db.get_offline_path(&t.video_id).is_none())
+            .map(|t| t.video_id)
+            .collect();
+        if !ids.is_empty() {
+            tokio::spawn(async move {
+                for vid in ids {
+                    let _ = resolver.resolve(&vid, quality).await;
+                }
+            });
+        }
+        self.enqueue_artwork_downloads(urls)
     }
 
     pub fn card_accent_color(&self, url: Option<&str>) -> Color {
@@ -2248,10 +2384,11 @@ impl App {
             ));
         }
 
-        // Ensure current track artwork is downloaded
+        // Ensure current track artwork is downloaded + smart prefetch next 2 tracks
         if let Some(url) = &track.thumbnail_url {
             tasks.push(self.enqueue_artwork_downloads(vec![url.clone()]));
         }
+        tasks.push(self.prefetch_upcoming_tracks());
 
         self.push_smtc_metadata();
         self.sync_external_states(true);
@@ -3002,20 +3139,51 @@ fn collect_playlist_thumbs(pl: &PlaylistDetail) -> Vec<String> {
     urls
 }
 
-fn is_newer_version(latest: &str, current: &str) -> bool {
-    let parse = |s: &str| -> (u32, u32, u32) {
-        let mut parts = s.trim_start_matches('v').split('.').map(|p| {
-            p.chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u32>()
-                .unwrap_or(0)
-        });
-        (
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-        )
+fn handle_global_event(
+    event: Event,
+    status: iced::event::Status,
+    _window_id: window::Id,
+) -> Option<Message> {
+    let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event else {
+        return None;
     };
-    parse(latest) > parse(current)
+
+    // Always allow Ctrl shortcuts and Escape
+    if modifiers.control() {
+        return match key.as_ref() {
+            Key::Character("k") | Key::Character("K") | Key::Character("f") | Key::Character("F") => {
+                Some(Message::GlobalShortcut(ShortcutAction::FocusSearch))
+            }
+            Key::Named(Named::ArrowLeft) => {
+                Some(Message::GlobalShortcut(ShortcutAction::PrevTrack))
+            }
+            Key::Named(Named::ArrowRight) => {
+                Some(Message::GlobalShortcut(ShortcutAction::NextTrack))
+            }
+            _ => None,
+        };
+    }
+    if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+        return Some(Message::GlobalShortcut(ShortcutAction::Escape));
+    }
+
+    // Ignore unmodified single-key shortcuts when a text input captured the event
+    if status == iced::event::Status::Captured || modifiers != Modifiers::empty() {
+        return None;
+    }
+
+    match key.as_ref() {
+        Key::Named(Named::Space) => Some(Message::GlobalShortcut(ShortcutAction::PlayPause)),
+        Key::Named(Named::ArrowLeft) => Some(Message::GlobalShortcut(ShortcutAction::SeekBack5s)),
+        Key::Named(Named::ArrowRight) => Some(Message::GlobalShortcut(ShortcutAction::SeekForward5s)),
+        Key::Named(Named::ArrowUp) => Some(Message::GlobalShortcut(ShortcutAction::VolumeUp)),
+        Key::Named(Named::ArrowDown) => Some(Message::GlobalShortcut(ShortcutAction::VolumeDown)),
+        Key::Character("m") | Key::Character("M") => {
+            Some(Message::GlobalShortcut(ShortcutAction::ToggleMute))
+        }
+        Key::Character("l") | Key::Character("L") => {
+            Some(Message::GlobalShortcut(ShortcutAction::ToggleLike))
+        }
+        _ => None,
+    }
 }

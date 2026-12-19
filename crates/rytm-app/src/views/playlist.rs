@@ -30,13 +30,38 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .into()
         })
         .unwrap_or_else(|| {
-            container(icons::disc(46.0, TEXT_MUTED))
-                .width(176)
-                .height(176)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(theme::art_placeholder_style)
-                .into()
+            let mut unique_handles = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for t in &pl.tracks {
+                if let Some(u) = &t.thumbnail_url {
+                    if seen.insert(u.as_str()) {
+                        if let Some(h) = app.art_cache.get(u) {
+                            unique_handles.push(h.clone());
+                            if unique_handles.len() == 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if unique_handles.len() == 4 {
+                build_collage_cover(unique_handles, 176.0, 10.0)
+            } else if let Some(first) = unique_handles.into_iter().next() {
+                image(first)
+                    .width(176)
+                    .height(176)
+                    .border_radius(10.0)
+                    .content_fit(ContentFit::Cover)
+                    .into()
+            } else {
+                container(icons::disc(46.0, TEXT_MUTED))
+                    .width(176)
+                    .height(176)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(theme::art_placeholder_style)
+                    .into()
+            }
         });
 
     let is_pinned = app.pinned_playlists.iter().any(|p| p.id == pl.id);
@@ -412,4 +437,52 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .height(Length::Fill)
         .width(Length::Fill)
         .into()
+}
+
+/// Renders a crisp 2x2 mosaic cover collage from 4 album artwork handles.
+pub fn build_collage_cover<'a>(
+    handles: Vec<iced::widget::image::Handle>,
+    size: f32,
+    radius: f32,
+) -> Element<'a, Message> {
+    let half = size * 0.5;
+    container(
+        column![
+            row![
+                image(handles[0].clone())
+                    .width(half)
+                    .height(half)
+                    .content_fit(ContentFit::Cover),
+                image(handles[1].clone())
+                    .width(half)
+                    .height(half)
+                    .content_fit(ContentFit::Cover),
+            ]
+            .spacing(0),
+            row![
+                image(handles[2].clone())
+                    .width(half)
+                    .height(half)
+                    .content_fit(ContentFit::Cover),
+                image(handles[3].clone())
+                    .width(half)
+                    .height(half)
+                    .content_fit(ContentFit::Cover),
+            ]
+            .spacing(0),
+        ]
+        .spacing(0),
+    )
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
+    .clip(true)
+    .style(move |_| container::Style {
+        border: Border {
+            radius: Radius::from(radius),
+            width: 1.0,
+            color: iced::Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+        },
+        ..Default::default()
+    })
+    .into()
 }

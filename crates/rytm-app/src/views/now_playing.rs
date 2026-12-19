@@ -3,7 +3,7 @@ use crate::i18n;
 use crate::icons;
 use crate::message::{ContextMenuTarget, Message, NowPlayingTab, QueueFilterChip};
 use crate::theme::{self, SPOTIFY_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
-use crate::widgets::EqBars;
+use crate::widgets::{EqBars, SpectrumStrip};
 use iced::border::Radius;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, Path};
@@ -13,7 +13,7 @@ use iced::widget::{
 use iced::gradient::Linear;
 use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Gradient, Length, Point, Radians,
-    Rectangle, Renderer, Size, Theme,
+    Rectangle, Renderer, Shadow, Size, Theme, Vector,
 };
 use rytm_audio::PlaybackState;
 use rytm_core::{LikeStatus, LyricsAlign, MusicVideoType, Track, format_duration_ms};
@@ -199,11 +199,27 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center)
         .width(Length::Fixed(420.0));
 
-        column![song_video_pill, space::vertical().height(16), art_frame, meta_row]
+        let mut left_stack = column![song_video_pill, space::vertical().height(16), art_frame, meta_row]
             .spacing(12)
             .align_x(Alignment::Center)
-            .width(Length::FillPortion(6))
-            .into()
+            .width(Length::FillPortion(6));
+
+        if app.settings.visualizer_bars_enabled {
+            let is_playing = app.playback_state == PlaybackState::Playing;
+            left_stack = left_stack.push(
+                SpectrumStrip::new(
+                    app.spectrum_bands,
+                    app.spectrum_peaks,
+                    pal.m3.primary,
+                    is_playing,
+                    420.0,
+                    36.0,
+                )
+                .view(),
+            );
+        }
+
+        left_stack.into()
     } else {
         column![
             container(icons::music_note(68.0, Color::from_rgba(1.0, 1.0, 1.0, 0.16)))
@@ -663,7 +679,12 @@ fn queue_track_row<'a>(
     let is_playing = app.playback_state == PlaybackState::Playing;
 
     let thumb: Element<'a, Message> = if is_current && app.settings.visualizer_bars_enabled {
-        container(EqBars::new(app.anim.phase, is_playing, Color::WHITE, 18.0).view())
+        let levels = app.eq_three_bands();
+        container(
+            EqBars::new(app.anim.phase, is_playing, Color::WHITE, 18.0)
+                .with_levels(levels)
+                .view(),
+        )
             .width(44)
             .height(44)
             .align_x(Alignment::Center)
@@ -935,6 +956,20 @@ fn lyrics_tab(app: &App) -> Element<'_, Message> {
                             },
                             width: if is_active { 1.0 } else { 0.0 },
                             radius: Radius::from(14.0),
+                        },
+                        shadow: if is_active {
+                            Shadow {
+                                color: Color::from_rgba(
+                                    m3_prim.r,
+                                    m3_prim.g,
+                                    m3_prim.b,
+                                    0.24 * line_ease,
+                                ),
+                                offset: Vector::ZERO,
+                                blur_radius: 16.0,
+                            }
+                        } else {
+                            Shadow::default()
                         },
                         ..Default::default()
                     }

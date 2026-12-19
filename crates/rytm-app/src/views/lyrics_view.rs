@@ -5,7 +5,10 @@ use crate::theme::{self, TEXT_PRIMARY};
 use iced::border::Radius;
 use iced::gradient::Linear;
 use iced::widget::{button, column, container, image, row, scrollable, space, stack, text};
-use iced::{Alignment, Background, Border, Color, ContentFit, Element, Gradient, Length, Radians};
+use iced::{
+    Alignment, Background, Border, Color, ContentFit, Element, Gradient, Length, Radians, Shadow,
+    Vector,
+};
 use rytm_core::{LyricsAlign, format_duration_ms};
 
 /// Spotify-style Full-Canvas Dynamic-Color Synced Lyrics view with rich multi-stop gradient,
@@ -255,6 +258,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
                             },
                             width: if is_active { 1.0 } else { 0.0 },
                             radius: Radius::from(16.0),
+                        },
+                        shadow: if is_active {
+                            Shadow {
+                                color: Color::from_rgba(
+                                    m3_prim.r,
+                                    m3_prim.g,
+                                    m3_prim.b,
+                                    0.24 * line_ease,
+                                ),
+                                offset: Vector::ZERO,
+                                blur_radius: 16.0,
+                            }
+                        } else {
+                            Shadow::default()
                         },
                         ..Default::default()
                     }

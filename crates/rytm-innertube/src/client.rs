@@ -304,6 +304,41 @@ impl InnertubeClient {
         Ok(parsers::parse_search(&doc, query))
     }
 
+    /// Discovers the matching music video (`OMV`) or studio song (`ATV`) counterpart ID
+    /// when `next` didn't return a `counterpart_video_id` directly.
+    pub async fn find_counterpart_video_id(
+        &self,
+        title: &str,
+        artist: &str,
+        current_video_id: &str,
+        currently_video: bool,
+    ) -> Result<Option<String>> {
+        let query = if artist.trim().is_empty() {
+            title.trim().to_string()
+        } else {
+            format!("{} {}", title.trim(), artist.trim())
+        };
+        if query.is_empty() {
+            return Ok(None);
+        }
+        let results = self.search(&query).await?;
+        let candidates = if currently_video {
+            &results.songs
+        } else {
+            &results.videos
+        };
+        let norm_title = title.trim().to_lowercase();
+        let best = candidates
+            .iter()
+            .find(|t| {
+                t.video_id != current_video_id
+                    && (t.title.to_lowercase().contains(&norm_title)
+                        || norm_title.contains(&t.title.to_lowercase()))
+            })
+            .or_else(|| candidates.iter().find(|t| t.video_id != current_video_id));
+        Ok(best.map(|t| t.video_id.clone()))
+    }
+
     pub async fn get_playlist_or_album(&self, browse_id: &str) -> Result<PlaylistDetail> {
         let normalized_id = if browse_id.starts_with("PL")
             || browse_id.starts_with("RD")

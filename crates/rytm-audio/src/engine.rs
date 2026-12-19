@@ -1,5 +1,6 @@
 use crate::dsp::{DspProcessor, equal_power_crossfade};
 use crate::source::{SkipTrailingProbeSource, StreamingHttpSource};
+use crate::spectrum::{SPECTRUM_BANDS, SharedSpectrum, SpectrumAnalyzer};
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rytm_core::EqSettings;
@@ -371,6 +372,7 @@ impl Deck {
 pub struct AudioEngine {
     cmd_tx: std::sync::mpsc::Sender<AudioCommand>,
     shutdown: Arc<AtomicBool>,
+    spectrum: Arc<SharedSpectrum>,
 }
 
 impl AudioEngine {
@@ -379,17 +381,30 @@ impl AudioEngine {
         let (event_tx, event_rx) = mpsc::unbounded_channel::<AudioEvent>();
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = shutdown.clone();
+        let spectrum = Arc::new(SharedSpectrum::new());
+        let spectrum_bg = spectrum.clone();
 
         thread::Builder::new()
             .name("rytm-audio-engine".into())
-            .spawn(move || run_audio_thread(cmd_rx, event_tx, shutdown_bg))
+            .spawn(move || run_audio_thread(cmd_rx, event_tx, shutdown_bg, spectrum_bg))
             .expect("Failed to spawn audio thread");
 
-        (Self { cmd_tx, shutdown }, event_rx)
+        (
+            Self {
+                cmd_tx,
+                shutdown,
+                spectrum,
+            },
+            event_rx,
+        )
     }
 
     pub fn send(&self, cmd: AudioCommand) {
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn spectrum_snapshot(&self) -> [f32; SPECTRUM_BANDS] {
+        self.spectrum.snapshot()
     }
 }
 
@@ -404,6 +419,7 @@ fn run_audio_thread(
     cmd_rx: std::sync::mpsc::Receiver<AudioCommand>,
     event_tx: mpsc::UnboundedSender<AudioEvent>,
     shutdown: Arc<AtomicBool>,
+    spectrum: Arc<SharedSpectrum>,
 ) {
     // Initialize CPAL WASAPI output
     let host = cpal::default_host();
@@ -474,6 +490,7 @@ fn run_audio_thread(
     info!("CPAL WASAPI output initialized at {out_sr} Hz ({out_channels} ch)");
 
     let mut dsp = DspProcessor::new(out_sr);
+    let mut analyzer = SpectrumAnalyzer::new(out_sr);
     let mut active_deck: Option<Deck> = None;
     let mut next_deck: Option<Deck> = None;
     let mut state = PlaybackState::Stopped;
@@ -640,6 +657,9 @@ fn run_audio_thread(
                 }
 
                 if !produced.is_empty() {
+                    if let Some(levels) = analyzer.push_stereo(&produced) {
+                        spectrum.store(&levels);
+                    }
                     let mut q = ring.lock().unwrap();
                     q.extend(produced);
                 }
@@ -668,6 +688,8 @@ fn run_audio_thread(
 
             thread::sleep(Duration::from_millis(8));
         } else {
+            analyzer.reset();
+            spectrum.decay_toward_zero(0.75);
             thread::sleep(Duration::from_millis(25));
         }
     }

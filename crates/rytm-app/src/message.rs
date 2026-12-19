@@ -191,6 +191,10 @@ pub enum Message {
         for_video_id: String,
         tracks: Vec<Track>,
     },
+    CounterpartFound {
+        for_video_id: String,
+        counterpart_id: String,
+    },
 
     // Lyrics
     LyricsLoaded {
@@ -310,18 +314,28 @@ pub enum Message {
     SignOut,
     AccountInfoLoaded(AccountInfo),
 
-    // Updates
+    // Updates & Shortcuts
     CheckForUpdates,
-    UpdateCheckFinished(Result<Option<UpdateInfo>, String>),
+    AutoUpdateChecked(Result<crate::updater::AutoUpdateResult, String>),
+    RestartToInstallUpdate,
     OpenUpdatePage(String),
+    GlobalShortcut(ShortcutAction),
     DismissToast,
 }
 
-#[derive(Debug, Clone)]
-pub struct UpdateInfo {
-    pub version: String,
-    pub html_url: String,
-    pub download_url: Option<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutAction {
+    PlayPause,
+    PrevTrack,
+    NextTrack,
+    SeekBack5s,
+    SeekForward5s,
+    VolumeUp,
+    VolumeDown,
+    ToggleMute,
+    ToggleLike,
+    FocusSearch,
+    Escape,
 }
 
 #[derive(Debug, Clone)]

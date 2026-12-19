@@ -7,6 +7,7 @@ mod icons;
 mod message;
 mod self_test;
 mod theme;
+mod updater;
 mod views;
 mod widgets;
 

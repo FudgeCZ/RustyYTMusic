@@ -390,28 +390,37 @@ pub fn extract_dominant_color(bytes: &[u8]) -> Option<Color> {
 /// for the full-bleed ambient backdrop behind the Now Playing screen.
 pub fn generate_blurred_backdrop(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     let img = image::load_from_memory(bytes).ok()?;
-    let small = img.resize_to_fill(160, 160, image::imageops::FilterType::Triangle);
-    let pass1 = image::imageops::blur(&small, 14.0);
-    let mut pass2 = image::imageops::blur(&pass1, 14.0);
+    let small = img.resize_to_fill(180, 180, image::imageops::FilterType::Triangle);
+    let pass1 = image::imageops::blur(&small, 16.0);
+    let pass2 = image::imageops::blur(&pass1, 16.0);
+    let mut pass3 = image::imageops::blur(&pass2, 10.0);
 
-    // Subtle darkening + gentle saturation lift so foreground white text always pops cleanly
-    for px in pass2.pixels_mut() {
+    let (w, h) = pass3.dimensions();
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.45;
+    let max_d = (cx * cx + cy * cy).sqrt().max(1.0);
+
+    // Rich saturation lift + silky radial vignette so foreground artwork & lyrics glow cleanly
+    for (x, y, px) in pass3.enumerate_pixels_mut() {
         let r = px[0] as f32 / 255.0;
         let g = px[1] as f32 / 255.0;
         let b = px[2] as f32 / 255.0;
         let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let sat_boost = 1.28;
-        let dr = (lum + (r - lum) * sat_boost).clamp(0.0, 1.0) * 0.56;
-        let dg = (lum + (g - lum) * sat_boost).clamp(0.0, 1.0) * 0.56;
-        let db = (lum + (b - lum) * sat_boost).clamp(0.0, 1.0) * 0.56;
+        let sat_boost = 1.38;
+        let dx = x as f32 - cx;
+        let dy = y as f32 - cy;
+        let dist = ((dx * dx + dy * dy).sqrt() / max_d).clamp(0.0, 1.0);
+        let vignette = 0.64 - dist * 0.30; // Brighter atmospheric center, velvet-dark edges
+        let dr = (lum + (r - lum) * sat_boost).clamp(0.0, 1.0) * vignette;
+        let dg = (lum + (g - lum) * sat_boost).clamp(0.0, 1.0) * vignette;
+        let db = (lum + (b - lum) * sat_boost).clamp(0.0, 1.0) * vignette;
         px[0] = (dr * 255.0) as u8;
         px[1] = (dg * 255.0) as u8;
         px[2] = (db * 255.0) as u8;
         px[3] = 255;
     }
 
-    let (w, h) = pass2.dimensions();
-    Some((w, h, pass2.into_raw()))
+    Some((w, h, pass3.into_raw()))
 }
 
 pub fn shell_panel_style(pal: Palette) -> impl Fn(&Theme) -> container::Style {
