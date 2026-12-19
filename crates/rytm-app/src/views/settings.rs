@@ -434,6 +434,33 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     Message::SetAnimationSpeed,
                 ),
                 setting_toggle(pal.accent, "Smooth ambient background color crossfade on track change", s.ambient_color_crossfade, Message::ToggleAmbientCrossfade),
+                setting_toggle(pal.accent, "Apple Music-style drifting color mesh backdrop in Now Playing", s.mesh_backdrop_enabled, Message::ToggleMeshBackdrop),
+                setting_slider(
+                    pal.accent,
+                    format!("Mesh Backdrop Intensity ({}%)", (s.mesh_backdrop_intensity * 100.0).round() as u32),
+                    0.2_f32..=1.0_f32,
+                    s.mesh_backdrop_intensity,
+                    0.05_f32,
+                    Message::SetMeshBackdropIntensity,
+                ),
+                setting_toggle(pal.accent, "Live bass-reactive aura glow & beat pulse behind album art", s.bass_reactive_glow_enabled, Message::ToggleBassReactiveGlow),
+                setting_slider(
+                    pal.accent,
+                    format!("Bass Glow Intensity ({}%)", (s.bass_reactive_intensity * 100.0).round() as u32),
+                    0.2_f32..=1.0_f32,
+                    s.bass_reactive_intensity,
+                    0.05_f32,
+                    Message::SetBassReactiveIntensity,
+                ),
+                row![
+                    text("Mini Player Mode").size(13).color(TEXT_SECONDARY),
+                    space::horizontal(),
+                    pill_choice(pal.accent, s.mini_player_mode == rytm_core::MiniPlayerMode::Compact, "Compact", Message::SetMiniPlayerMode(rytm_core::MiniPlayerMode::Compact)),
+                    pill_choice(pal.accent, s.mini_player_mode == rytm_core::MiniPlayerMode::Expanded, "Expanded", Message::SetMiniPlayerMode(rytm_core::MiniPlayerMode::Expanded)),
+                    pill_choice(pal.accent, s.mini_player_mode == rytm_core::MiniPlayerMode::LyricPill, "Lyric Pill", Message::SetMiniPlayerMode(rytm_core::MiniPlayerMode::LyricPill)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
                 setting_toggle(pal.accent, "Subtle album art breathing glow in Now Playing", s.album_art_breathing, Message::ToggleArtBreathing),
                 rule::horizontal(1).style(theme::hairline_rule_style),
                 setting_toggle(pal.accent, "Smooth inertia scrolling everywhere (mouse wheel & trackpad)", s.smooth_scroll_enabled, Message::ToggleSmoothScroll),

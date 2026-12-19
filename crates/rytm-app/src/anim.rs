@@ -19,6 +19,12 @@ pub struct AnimState {
     /// Continuous phase (seconds) for animated EQ bars & shimmer placeholders
     pub phase: f32,
 
+    /// Continuous slow drift phase for the Apple Music-style mesh backdrop orbs
+    pub mesh_phase: f32,
+
+    /// Smoothed live sub-bass FFT energy (`0.0 ..= 1.0`) for beat-reactive aura glow
+    pub bass_energy: f32,
+
     /// Critically damped spring scroll offset + velocity for silky Apple Music-style lyrics glide
     pub lyrics_scroll_y: f32,
     pub lyrics_scroll_vel: f32,
@@ -42,6 +48,8 @@ impl Default for AnimState {
             np_tab_pos: 0.0,
             np_tab_target: 0.0,
             phase: 0.0,
+            mesh_phase: 0.0,
+            bass_energy: 0.0,
             lyrics_scroll_y: 0.0,
             lyrics_scroll_vel: 0.0,
             lyrics_scroll_target_y: 0.0,
@@ -185,7 +193,21 @@ impl AnimState {
 
         if playing {
             self.phase = (self.phase + dt) % 1000.0;
+            self.mesh_phase = (self.mesh_phase + dt * 0.85) % 10000.0;
+        } else {
+            self.mesh_phase = (self.mesh_phase + dt * 0.14) % 10000.0;
         }
+    }
+
+    pub fn update_bass_energy(&mut self, target: f32, dt_secs: f32) {
+        let target = target.clamp(0.0, 1.0);
+        let dt = dt_secs.clamp(0.001, 0.08);
+        let k = if target > self.bass_energy {
+            1.0 - (-22.0 * dt).exp()
+        } else {
+            1.0 - (-6.8 * dt).exp()
+        };
+        self.bass_energy = (self.bass_energy + (target - self.bass_energy) * k).clamp(0.0, 1.0);
     }
 
     /// Gentle cubic ease-out value for transitions.

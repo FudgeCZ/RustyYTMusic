@@ -455,11 +455,18 @@ pub enum VisualizerStyle {
     Mirror,
     GlowWave,
     Blocks,
+    Waveform,
 }
 
 impl VisualizerStyle {
     pub fn all() -> &'static [Self] {
-        &[Self::Bars, Self::Mirror, Self::GlowWave, Self::Blocks]
+        &[
+            Self::Bars,
+            Self::Mirror,
+            Self::GlowWave,
+            Self::Blocks,
+            Self::Waveform,
+        ]
     }
 
     pub fn label(self) -> &'static str {
@@ -468,8 +475,110 @@ impl VisualizerStyle {
             Self::Mirror => "Mirror",
             Self::GlowWave => "Glow Wave",
             Self::Blocks => "LED Blocks",
+            Self::Waveform => "Waveform",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MiniPlayerMode {
+    Compact,
+    #[default]
+    Expanded,
+    LyricPill,
+}
+
+impl MiniPlayerMode {
+    pub fn all() -> &'static [Self] {
+        &[Self::Compact, Self::Expanded, Self::LyricPill]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Expanded => "Expanded",
+            Self::LyricPill => "Lyric Pill",
+        }
+    }
+
+    pub fn size(self) -> (f32, f32) {
+        match self {
+            Self::Compact => (390.0, 122.0),
+            Self::Expanded => (390.0, 198.0),
+            Self::LyricPill => (540.0, 72.0),
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Compact => Self::Expanded,
+            Self::Expanded => Self::LyricPill,
+            Self::LyricPill => Self::Compact,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RecapRange {
+    Days7,
+    #[default]
+    Days30,
+    AllTime,
+}
+
+impl RecapRange {
+    pub fn all() -> &'static [Self] {
+        &[Self::Days7, Self::Days30, Self::AllTime]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Days7 => "7 Days",
+            Self::Days30 => "30 Days",
+            Self::AllTime => "All Time",
+        }
+    }
+
+    pub fn days(self) -> Option<i64> {
+        match self {
+            Self::Days7 => Some(7),
+            Self::Days30 => Some(30),
+            Self::AllTime => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RecapTrackStat {
+    pub track: Track,
+    pub play_count: usize,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecapArtistStat {
+    pub name: String,
+    pub browse_id: Option<String>,
+    pub thumbnail_url: Option<String>,
+    pub play_count: usize,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RecapStats {
+    pub total_plays: usize,
+    pub total_duration_ms: u64,
+    pub unique_tracks: usize,
+    pub unique_artists: usize,
+    pub current_streak_days: usize,
+    pub longest_streak_days: usize,
+    pub top_tracks: Vec<RecapTrackStat>,
+    pub top_artists: Vec<RecapArtistStat>,
+    /// Last 7 calendar days ending today: `(label, play_count)`
+    pub daily_plays: Vec<(String, usize)>,
+    /// 24-hour distribution (`0..24` local hour)
+    pub hourly_plays: [usize; 24],
+    pub peak_hour: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -550,6 +659,11 @@ pub struct AppSettings {
     pub smooth_scroll_enabled: bool,
     pub smooth_scroll_speed: f32,
     pub smooth_scroll_damping: f32,
+    pub mesh_backdrop_enabled: bool,
+    pub mesh_backdrop_intensity: f32,
+    pub bass_reactive_glow_enabled: bool,
+    pub bass_reactive_intensity: f32,
+    pub mini_player_mode: MiniPlayerMode,
 
     // Audio & Playback
     pub volume: f32,
@@ -639,6 +753,11 @@ impl Default for AppSettings {
             smooth_scroll_enabled: true,
             smooth_scroll_speed: 1.0,
             smooth_scroll_damping: 1.0,
+            mesh_backdrop_enabled: true,
+            mesh_backdrop_intensity: 0.65,
+            bass_reactive_glow_enabled: true,
+            bass_reactive_intensity: 0.75,
+            mini_player_mode: MiniPlayerMode::Expanded,
 
             volume: 0.85,
             muted: false,

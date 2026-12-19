@@ -103,6 +103,8 @@ enum StepAction {
     CaptureSearch,
     LibraryPlaylists,
     LibraryHistory,
+    Recap,
+    ZenMode,
     PlayFirstSong,
     NpUpNext,
     NpLyricsStart,
@@ -156,9 +158,11 @@ impl SelfTestRunner {
             TestStep { name: "06_search", wait: Duration::from_millis(900), action: StepAction::CaptureSearch },
             TestStep { name: "07_library_playlists", wait: Duration::from_millis(500), action: StepAction::LibraryPlaylists },
             TestStep { name: "08_library_history", wait: Duration::from_millis(500), action: StepAction::LibraryHistory },
+            TestStep { name: "08b_recap", wait: Duration::from_millis(600), action: StepAction::Recap },
             TestStep { name: "09_playlist", wait: Duration::from_millis(2200), action: StepAction::PlaylistView },
             TestStep { name: "10_np_upnext", wait: Duration::from_millis(8500), action: StepAction::PlayFirstSong },
             TestStep { name: "11_np_upnext_settled", wait: Duration::from_millis(1200), action: StepAction::NpUpNext },
+            TestStep { name: "11b_zen_mode", wait: Duration::from_millis(900), action: StepAction::ZenMode },
             TestStep { name: "12_np_lyrics_start", wait: Duration::from_millis(1200), action: StepAction::NpLyricsStart },
             TestStep { name: "13_np_lyrics_mid", wait: Duration::from_millis(1600), action: StepAction::NpLyricsMid },
             TestStep { name: "14_np_related", wait: Duration::from_millis(800), action: StepAction::NpRelated },
@@ -302,6 +306,7 @@ pub fn tick(app: &mut App) -> Task<Message> {
             app.popover = ActivePopover::None;
             app.context_menu = None;
             app.toast = None;
+            app.zen_mode = false;
 
             match step_action {
                 StepAction::WaitHomeReady => {
@@ -341,6 +346,17 @@ pub fn tick(app: &mut App) -> Task<Message> {
                     app.now_playing_open = false;
                     app.library_tab = LibraryTab::History;
                     task = app.update(Message::Navigate(Route::Library));
+                }
+                StepAction::Recap => {
+                    app.now_playing_open = false;
+                    app.zen_mode = false;
+                    task = app.update(Message::Navigate(Route::Recap));
+                }
+                StepAction::ZenMode => {
+                    app.now_playing_open = true;
+                    app.zen_mode = true;
+                    app.anim.now_playing_open_t = 1.0;
+                    app.anim.now_playing_target = 1.0;
                 }
                 StepAction::PlaylistView => {
                     // Open first album/playlist card from Home feed if available

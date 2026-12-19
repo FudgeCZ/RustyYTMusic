@@ -1,7 +1,8 @@
 use crate::anim::AnimState;
 use crate::message::{
-    ActivePopover, ContextMenuTarget, LibraryTab, Message, NowPlayingTab, PlaylistSort,
-    QueueFilterChip, ResolvedAudioReady, Route, SearchTab, SettingsCategory, ShortcutAction,
+    ActivePopover, ArtistDiscogFilter, ContextMenuTarget, LibraryTab, Message, NowPlayingTab,
+    PlaylistSort, QueueFilterChip, ResolvedAudioReady, Route, SearchTab, SettingsCategory,
+    ShortcutAction,
 };
 use crate::theme::{self, Palette, TEXT_PRIMARY, extract_dominant_color, parse_hex_color};
 use crate::updater::{AutoUpdateResult, ReadyUpdate};
@@ -15,7 +16,7 @@ use rytm_audio::{
 use rytm_core::{
     AccentMode, AccountInfo, AppPaths, AppSettings, ArtistDetail, Database, EqSettings, HomeFeed,
     LikeStatus, LyricsData, MediaCardKind, MusicVideoType, PlaybackQueue, PlaylistDetail,
-    PlaylistSummary, SearchResults, Track, queue::PrevAction,
+    PlaylistSummary, RecapRange, RecapStats, SearchResults, Track, queue::PrevAction,
 };
 use rytm_innertube::{InnertubeClient, LyricsFetcher, StreamResolver, import_ytm_desktop_cookies};
 use rytm_windows::bridge::BridgeSongPayload;
@@ -61,6 +62,7 @@ pub struct App {
     pub nav_back: Vec<Route>,
     pub nav_forward: Vec<Route>,
     pub now_playing_open: bool,
+    pub zen_mode: bool,
     pub np_tab: NowPlayingTab,
     pub queue_filter: QueueFilterChip,
     pub settings_cat: SettingsCategory,
@@ -69,6 +71,11 @@ pub struct App {
     last_anim_instant: Instant,
     pub search_tab: SearchTab,
     pub library_tab: LibraryTab,
+    pub library_grid_mode: bool,
+    pub artist_discog_filter: ArtistDiscogFilter,
+    pub recent_searches: Vec<String>,
+    pub recap_range: RecapRange,
+    pub recap_stats: RecapStats,
     pub popover: ActivePopover,
     pub context_menu: Option<ContextMenuTarget>,
     pub toast: Option<(String, Instant)>,
@@ -192,6 +199,7 @@ impl App {
         let play_history = db.recent_history(80);
         let offline_tracks = db.list_offline_tracks();
         let audio_cache_bytes = db.audio_cache_size_bytes();
+        let recap_stats = db.compute_recap(RecapRange::Days30.days(), rytm_windows::local_utc_offset_secs());
 
         let (main_id, open_main) = window::open(window::Settings {
             size: Size::new(1340.0, 840.0),
@@ -222,6 +230,7 @@ impl App {
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             now_playing_open: false,
+            zen_mode: false,
             np_tab: NowPlayingTab::UpNext,
             queue_filter: QueueFilterChip::All,
             settings_cat: SettingsCategory::Appearance,
@@ -230,6 +239,11 @@ impl App {
             last_anim_instant: Instant::now(),
             search_tab: SearchTab::All,
             library_tab: LibraryTab::Playlists,
+            library_grid_mode: true,
+            artist_discog_filter: ArtistDiscogFilter::All,
+            recent_searches: Vec::new(),
+            recap_range: RecapRange::Days30,
+            recap_stats,
             popover: ActivePopover::None,
             context_menu: None,
             toast: None,
@@ -403,6 +417,23 @@ impl App {
         Some(format!("{}:{:02}", secs / 60, secs % 60))
     }
 
+    pub fn color_for_url(&self, url: &str) -> Option<Color> {
+        self.art_colors.get(url).copied()
+    }
+
+    pub fn spectrum_levels_3(&self) -> [f32; 3] {
+        let bass = (self.spectrum_bands[0] + self.spectrum_bands[1] + self.spectrum_bands[2]) / 3.0;
+        let mid = (self.spectrum_bands[7] + self.spectrum_bands[8] + self.spectrum_bands[9]) / 3.0;
+        let treb = (self.spectrum_bands[16] + self.spectrum_bands[18] + self.spectrum_bands[20]) / 3.0;
+        [bass.clamp(0.0, 1.0), mid.clamp(0.0, 1.0), treb.clamp(0.0, 1.0)]
+    }
+
+    pub fn refresh_recap(&mut self) {
+        self.recap_stats = self
+            .db
+            .compute_recap(self.recap_range.days(), rytm_windows::local_utc_offset_secs());
+    }
+
     pub fn current_two_lyric_lines(&self) -> (String, String) {
         let Some(lyrics) = &self.current_lyrics else {
             return (
@@ -442,9 +473,13 @@ impl App {
             && (self.anim.is_transitioning()
                 || has_live_peaks
                 || has_shimmer
+                || (self.zen_mode && (self.settings.mesh_backdrop_enabled || self.settings.visualizer_bars_enabled))
                 || (self.now_playing_open
-                    && self.playback_state == PlaybackState::Playing
-                    && (self.settings.album_art_breathing || self.settings.visualizer_bars_enabled)));
+                    && (self.settings.mesh_backdrop_enabled
+                        || (self.playback_state == PlaybackState::Playing
+                            && (self.settings.album_art_breathing
+                                || self.settings.visualizer_bars_enabled
+                                || self.settings.bass_reactive_glow_enabled)))));
         let mut subs = vec![
             iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
             window::close_events().map(Message::WindowClosed),
@@ -501,6 +536,15 @@ impl App {
                         self.spectrum_peaks[i] = (self.spectrum_peaks[i] - dt_clamped * decay).max(0.0);
                     }
                 }
+                let bass_target = if self.playback_state == PlaybackState::Playing {
+                    ((self.spectrum_bands[0] + self.spectrum_bands[1] + self.spectrum_bands[2] + self.spectrum_bands[3])
+                        * 0.25
+                        * self.settings.visualizer_sensitivity)
+                        .clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.anim.update_bass_energy(bass_target, dt_clamped);
                 if self.anim.now_playing_target == 0.0 && self.anim.now_playing_open_t <= 0.004 {
                     self.now_playing_open = false;
                 }
@@ -572,8 +616,9 @@ impl App {
                 if let Some(id) = self.mini_window_id.take() {
                     window::close(id)
                 } else {
+                    let (w, h) = self.settings.mini_player_mode.size();
                     let (mini_id, open_task) = window::open(window::Settings {
-                        size: Size::new(380.0, 152.0),
+                        size: Size::new(w, h),
                         resizable: false,
                         decorations: false,
                         level: window::Level::AlwaysOnTop,
@@ -595,10 +640,25 @@ impl App {
                     Task::none()
                 }
             }
+            Message::CycleMiniPlayerMode => {
+                let next = self.settings.mini_player_mode.next();
+                self.update(Message::SetMiniPlayerMode(next))
+            }
+            Message::SetMiniPlayerMode(mode) => {
+                self.settings.mini_player_mode = mode;
+                let _ = self.db.save_settings(&self.settings);
+                if let Some(id) = self.mini_window_id {
+                    let (w, h) = mode.size();
+                    window::resize(id, Size::new(w, h))
+                } else {
+                    Task::none()
+                }
+            }
 
             // ---- Navigation ----
             Message::Navigate(target) => {
                 self.now_playing_open = false;
+                self.zen_mode = false;
                 self.anim.now_playing_target = 0.0;
                 if self.route != target {
                     self.nav_back.push(self.route.clone());
@@ -633,6 +693,22 @@ impl App {
                         } else {
                             art_task
                         }
+                    }
+                    Route::Recap => {
+                        self.refresh_recap();
+                        let urls: Vec<String> = self
+                            .recap_stats
+                            .top_tracks
+                            .iter()
+                            .filter_map(|t| t.track.thumbnail_url.clone())
+                            .chain(
+                                self.recap_stats
+                                    .top_artists
+                                    .iter()
+                                    .filter_map(|a| a.thumbnail_url.clone()),
+                            )
+                            .collect();
+                        self.enqueue_artwork_downloads(urls)
                     }
                     Route::LyricsFull => {
                         self.last_scrolled_lyric_key = None;
@@ -1065,6 +1141,33 @@ impl App {
                 self.queue.play_track(track, context_label);
                 self.start_current_track(0)
             }
+            Message::ToggleZenMode => {
+                self.zen_mode = !self.zen_mode;
+                if self.zen_mode {
+                    self.now_playing_open = true;
+                    self.anim.now_playing_target = 1.0;
+                }
+                Task::none()
+            }
+            Message::SetLibraryGridMode(grid) => {
+                self.library_grid_mode = grid;
+                Task::none()
+            }
+            Message::SetArtistDiscogFilter(f) => {
+                self.artist_discog_filter = f;
+                Task::none()
+            }
+            Message::SetRecapRange(range) => {
+                self.recap_range = range;
+                self.refresh_recap();
+                let urls: Vec<String> = self
+                    .recap_stats
+                    .top_tracks
+                    .iter()
+                    .filter_map(|t| t.track.thumbnail_url.clone())
+                    .collect();
+                self.enqueue_artwork_downloads(urls)
+            }
             Message::PlayContext {
                 tracks,
                 start_index,
@@ -1072,6 +1175,22 @@ impl App {
             } => {
                 self.context_menu = None;
                 self.queue.play_context(tracks, start_index, label);
+                self.start_current_track(0)
+            }
+            Message::ShufflePlayContext { tracks, label } => {
+                self.context_menu = None;
+                if tracks.is_empty() {
+                    return Task::none();
+                }
+                let start_idx = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_nanos() as usize)
+                    .unwrap_or(0)
+                    % tracks.len();
+                self.queue.play_context(tracks, start_idx, label);
+                if !self.queue.shuffle {
+                    self.queue.toggle_shuffle();
+                }
                 self.start_current_track(0)
             }
             Message::PlayNext(track) => {
@@ -1947,6 +2066,26 @@ impl App {
                 let _ = self.db.save_settings(&self.settings);
                 Task::none()
             }
+            Message::ToggleMeshBackdrop(on) => {
+                self.settings.mesh_backdrop_enabled = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetMeshBackdropIntensity(v) => {
+                self.settings.mesh_backdrop_intensity = v.clamp(0.2, 1.0);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleBassReactiveGlow(on) => {
+                self.settings.bass_reactive_glow_enabled = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetBassReactiveIntensity(v) => {
+                self.settings.bass_reactive_intensity = v.clamp(0.2, 1.0);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
             Message::SetBackdropBrightness(b) => {
                 self.settings.backdrop_brightness = b.clamp(0.25, 1.0);
                 let _ = self.db.save_settings(&self.settings);
@@ -2302,8 +2441,12 @@ impl App {
                     }
                 }
                 ShortcutAction::FocusSearch => operation::focus(search_input_id()),
+                ShortcutAction::ToggleZen => self.update(Message::ToggleZenMode),
                 ShortcutAction::Escape => {
-                    if self.context_menu.is_some() {
+                    if self.zen_mode {
+                        self.zen_mode = false;
+                        Task::none()
+                    } else if self.context_menu.is_some() {
                         self.update(Message::CloseContextMenu)
                     } else if self.popover != ActivePopover::None {
                         self.update(Message::SetPopover(ActivePopover::None))
@@ -2342,6 +2485,7 @@ impl App {
             Route::Explore => views::explore::view(self, &self.explore_feed, self.explore_loading),
             Route::Search => views::search::view(self),
             Route::Library => views::library::view(self),
+            Route::Recap => views::recap::view(self),
             Route::Playlist(_) => views::playlist::view(self),
             Route::Artist(_) => views::artist::view(self),
             Route::LyricsFull => views::lyrics_view::view(self),
@@ -2382,6 +2526,10 @@ impl App {
         .height(Length::Fill);
 
         let mut layers = stack![shell];
+
+        if self.zen_mode {
+            layers = layers.push(views::now_playing::zen_view(self));
+        }
 
         if let Some(overlay) = views::modals::overlay_view(self) {
             layers = layers.push(overlay);
@@ -2506,6 +2654,9 @@ impl App {
             self.nav_forward.clear();
             self.route = Route::Search;
         }
+        self.recent_searches.retain(|x| !x.eq_ignore_ascii_case(&q));
+        self.recent_searches.insert(0, q.clone());
+        self.recent_searches.truncate(8);
         self.search_loading = true;
         let client = self.client.clone();
         Task::perform(
@@ -2520,6 +2671,9 @@ impl App {
         };
         let _ = self.db.record_play(&track);
         self.play_history = self.db.recent_history(80);
+        if self.route == Route::Recap {
+            self.refresh_recap();
+        }
         self.position_ms = start_ms;
         self.duration_ms = track.duration_ms;
         self.playback_state = PlaybackState::Loading;
@@ -3443,6 +3597,9 @@ fn handle_global_event(
             }
             _ => None,
         };
+    }
+    if matches!(key.as_ref(), Key::Named(Named::F11)) {
+        return Some(Message::GlobalShortcut(ShortcutAction::ToggleZen));
     }
     if matches!(key.as_ref(), Key::Named(Named::Escape)) {
         return Some(Message::GlobalShortcut(ShortcutAction::Escape));

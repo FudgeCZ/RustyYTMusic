@@ -24,6 +24,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let is_home = !app.now_playing_open && app.route == Route::Home;
     let is_explore = !app.now_playing_open && app.route == Route::Explore;
     let is_library = !app.now_playing_open && app.route == Route::Library;
+    let is_recap = !app.now_playing_open && app.route == Route::Recap;
 
     let icon_color = |active: bool| {
         if active {
@@ -49,6 +50,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             nav_item(collapsed, pal, icons::home(19.0, icon_color(is_home)), s.home, Route::Home, is_home),
             nav_item(collapsed, pal, icons::compass(19.0, icon_color(is_explore)), s.explore, Route::Explore, is_explore),
             nav_item(collapsed, pal, icons::library(19.0, icon_color(is_library)), s.library, Route::Library, is_library),
+            nav_item(collapsed, pal, icons::bar_chart(19.0, icon_color(is_recap)), s.recap, Route::Recap, is_recap),
         ]
         .spacing(4)
     } else {
@@ -56,6 +58,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             nav_item(collapsed, pal, icons::home(19.0, icon_color(is_home)), s.home, Route::Home, is_home),
             nav_item(collapsed, pal, icons::compass(19.0, icon_color(is_explore)), s.explore, Route::Explore, is_explore),
             nav_item(collapsed, pal, icons::library(19.0, icon_color(is_library)), s.library, Route::Library, is_library),
+            nav_item(collapsed, pal, icons::bar_chart(19.0, icon_color(is_recap)), s.recap, Route::Recap, is_recap),
         ]
         .spacing(4)
     };

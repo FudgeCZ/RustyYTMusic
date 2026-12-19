@@ -3,7 +3,7 @@ use crate::i18n;
 use crate::icons;
 use crate::message::{ContextMenuTarget, Message, NowPlayingTab, QueueFilterChip};
 use crate::theme::{self, SPOTIFY_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
-use crate::widgets::{EqBars, SpectrumStrip, smooth_h, smooth_v};
+use crate::widgets::{BassAura, EqBars, MeshBackdrop, SpectrumStrip, smooth_h, smooth_v};
 use iced::border::Radius;
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, Path};
@@ -36,7 +36,39 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .and_then(|u| app.art_blurred.get(u))
         .cloned();
 
-    // ---- Close / Collapse bar at top-right ----
+    // ---- Close / Zen Theater bar at top-right ----
+    let zen_btn = button(
+        row![
+            icons::expand(14.0, TEXT_PRIMARY),
+            text(if app.settings.language == rytm_core::AppLanguage::Czech {
+                "Zen"
+            } else {
+                "Zen"
+            })
+            .size(11.5)
+            .font(theme::font_medium())
+            .color(TEXT_PRIMARY),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::ToggleZenMode)
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(if matches!(status, button::Status::Hovered) {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+        })),
+        text_color: TEXT_PRIMARY,
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+            width: 1.0,
+            radius: Radius::from(16.0),
+        },
+        ..Default::default()
+    })
+    .padding([6, 12]);
+
     let collapse_btn = button(
         container(icons::arrow_down(18.0, TEXT_SECONDARY))
             .width(34)
@@ -151,15 +183,44 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .into()
             });
 
-        // Clean crisp frame with NO speckled wgpu shadow halo & NO breathing wobble
+        // Clean crisp frame with optional live bass-reactive aura glow behind the cover
         let art_frame = container(art_widget).style(move |_| container::Style {
             border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
                 width: 1.0,
                 radius: Radius::from(pal.art_radius.max(10.0)),
             },
             ..Default::default()
         });
+
+        let art_stage: Element<'_, Message> = if app.settings.bass_reactive_glow_enabled {
+            let aura_size = art_size + 96.0;
+            stack![
+                container(
+                    BassAura::new(
+                        pal.m3.primary,
+                        aura_size,
+                        app.anim.bass_energy,
+                        app.settings.bass_reactive_intensity,
+                    )
+                    .view(),
+                )
+                .width(aura_size)
+                .height(aura_size)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+                container(art_frame)
+                    .width(aura_size)
+                    .height(aura_size)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            ]
+            .width(aura_size)
+            .height(aura_size)
+            .into()
+        } else {
+            art_frame.into()
+        };
 
         let liked = track.like_status == LikeStatus::Liked;
         let is_offline = app.is_track_offline(&track.video_id);
@@ -199,8 +260,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center)
         .width(Length::Fixed(420.0));
 
-        let mut left_stack = column![song_video_pill, space::vertical().height(16), art_frame, meta_row]
-            .spacing(12)
+        let mut left_stack = column![song_video_pill, art_stage, meta_row]
+            .spacing(if app.settings.bass_reactive_glow_enabled { 0 } else { 12 })
             .align_x(Alignment::Center)
             .width(Length::FillPortion(6));
 
@@ -349,7 +410,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .width(Length::FillPortion(5))
     .height(Length::Fill);
 
-    let top_row = row![space::horizontal(), collapse_btn]
+    let top_row = row![space::horizontal(), zen_btn, collapse_btn]
+        .spacing(8)
+        .align_y(Alignment::Center)
         .padding([8, 22])
         .width(Length::Fill);
 
@@ -391,6 +454,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .add_stop(1.0, Color::from_rgba(0.0, 0.0, 0.0, 0.72)),
     ));
 
+    let mesh_layer: Element<'_, Message> = if app.settings.mesh_backdrop_enabled {
+        MeshBackdrop::new(
+            pal.ambient,
+            app.anim.mesh_phase,
+            app.settings.mesh_backdrop_intensity,
+            if app.settings.bass_reactive_glow_enabled {
+                app.anim.bass_energy * app.settings.bass_reactive_intensity
+            } else {
+                0.0
+            },
+        )
+        .view()
+    } else {
+        space::horizontal().into()
+    };
+
     if let Some(h) = blurred_handle {
         container(
             stack![
@@ -398,6 +477,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .content_fit(ContentFit::Cover),
+                mesh_layer,
                 container(space::horizontal())
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -435,16 +515,26 @@ pub fn view(app: &App) -> Element<'_, Message> {
         })
         .into()
     } else {
-        foreground
-            .style(move |_| container::Style {
-                background: Some(bg),
-                border: Border {
-                    radius: Radius::from(12.0),
-                    ..Default::default()
-                },
+        container(
+            stack![
+                mesh_layer,
+                foreground,
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(bg),
+            border: Border {
+                radius: Radius::from(12.0),
                 ..Default::default()
-            })
-            .into()
+            },
+            ..Default::default()
+        })
+        .into()
     }
 }
 
@@ -1324,5 +1414,384 @@ impl canvas::Program<Message> for SlidingUnderline {
         frame.fill(&bar, self.color);
 
         vec![frame.into_geometry()]
+    }
+}
+
+/// Distraction-free Zen / Karaoke Theater overlay: vivid drifting album-color mesh backdrop,
+/// bass-reactive glowing cover art, giant centered synced lyrics, live FFT strip, and minimal controls.
+pub fn zen_view(app: &App) -> Element<'_, Message> {
+    let pal = app.palette();
+    let s = i18n::tr(app.settings.language);
+    let is_playing = app.playback_state == PlaybackState::Playing;
+
+    let blurred_handle = app
+        .queue
+        .current
+        .as_ref()
+        .and_then(|t| t.thumbnail_url.as_ref())
+        .and_then(|u| app.art_blurred.get(u))
+        .cloned();
+
+    let exit_btn = button(
+        row![
+            icons::shrink(14.0, TEXT_PRIMARY),
+            text(if app.settings.language == rytm_core::AppLanguage::Czech {
+                "Ukončit Zen (F11)"
+            } else {
+                "Exit Zen (F11)"
+            })
+            .size(12)
+            .font(theme::font_medium())
+            .color(TEXT_PRIMARY),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+    )
+    .on_press(Message::ToggleZenMode)
+    .style(move |_, status| button::Style {
+        background: Some(Background::Color(if matches!(status, button::Status::Hovered) {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.20)
+        } else {
+            Color::from_rgba(0.0, 0.0, 0.0, 0.42)
+        })),
+        text_color: TEXT_PRIMARY,
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+            width: 1.0,
+            radius: Radius::from(18.0),
+        },
+        ..Default::default()
+    })
+    .padding([7, 14]);
+
+    let top_bar = row![
+        text("ZEN THEATER")
+            .size(10.5)
+            .font(theme::font_semibold())
+            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.45)),
+        space::horizontal(),
+        exit_btn,
+    ]
+    .align_y(Alignment::Center)
+    .padding([14, 26])
+    .width(Length::Fill);
+
+    // Center cover + bass aura
+    let art_size = 248.0_f32;
+    let aura_size = art_size + 112.0;
+    let art_content: Element<'_, Message> = app
+        .queue
+        .current
+        .as_ref()
+        .and_then(|t| t.thumbnail_url.as_ref())
+        .and_then(|u| app.art_cache.get(u))
+        .map(|h| {
+            image(h.clone())
+                .width(art_size)
+                .height(art_size)
+                .border_radius(18.0)
+                .content_fit(ContentFit::Cover)
+                .into()
+        })
+        .unwrap_or_else(|| {
+            container(icons::disc(72.0, Color::from_rgba(1.0, 1.0, 1.0, 0.22)))
+                .width(art_size)
+                .height(art_size)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(theme::art_placeholder_style)
+                .into()
+        });
+
+    let framed_art = container(art_content).style(|_| container::Style {
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+            width: 1.0,
+            radius: Radius::from(18.0),
+        },
+        ..Default::default()
+    });
+
+    let hero_art = stack![
+        container(
+            BassAura::new(
+                pal.m3.primary,
+                aura_size,
+                app.anim.bass_energy,
+                if app.settings.bass_reactive_glow_enabled {
+                    (app.settings.bass_reactive_intensity * 1.2).min(1.0)
+                } else {
+                    0.35
+                },
+            )
+            .view(),
+        )
+        .width(aura_size)
+        .height(aura_size)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center),
+        container(framed_art)
+            .width(aura_size)
+            .height(aura_size)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    ]
+    .width(aura_size)
+    .height(aura_size);
+
+    let (title, artist) = if let Some(t) = &app.queue.current {
+        (t.title.clone(), t.artist_display())
+    } else {
+        (s.nothing_playing.to_string(), s.pick_song.to_string())
+    };
+
+    // Giant centered Karaoke lyric block (prev / active / next) — hide duplicate title when no lyrics exist
+    let lyric_col: Element<'_, Message> = if let Some(lyrics) = &app.current_lyrics {
+        let (prev_line, active_line, next_line) = if lyrics.is_synced && !lyrics.lines.is_empty() {
+            let eff_pos = app.position_ms as i64 + app.lyrics_offset_ms + app.settings.lyrics_global_offset_ms;
+            let idx = lyrics.active_line_index(eff_pos).unwrap_or(0);
+            let prev = idx
+                .checked_sub(1)
+                .and_then(|i| lyrics.lines.get(i))
+                .map(|l| l.text.clone())
+                .unwrap_or_default();
+            let cur = lyrics.lines.get(idx).map(|l| l.text.clone()).unwrap_or_default();
+            let nxt = lyrics.lines.get(idx + 1).map(|l| l.text.clone()).unwrap_or_default();
+            (prev, cur, nxt)
+        } else {
+            (
+                String::new(),
+                lyrics.lines.first().map(|l| l.text.clone()).unwrap_or_default(),
+                lyrics.lines.get(1).map(|l| l.text.clone()).unwrap_or_default(),
+            )
+        };
+
+        column![
+            text(if prev_line.is_empty() { " ".to_string() } else { prev_line })
+                .size(18)
+                .font(theme::font_medium())
+                .align_x(Alignment::Center)
+                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.34)),
+            container(
+                text(if active_line.is_empty() { "♪".to_string() } else { active_line })
+                    .size(38)
+                    .font(theme::font_bold())
+                    .align_x(Alignment::Center)
+                    .color(TEXT_PRIMARY),
+            )
+            .padding([10, 24])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    pal.m3.primary.r,
+                    pal.m3.primary.g,
+                    pal.m3.primary.b,
+                    if app.settings.lyrics_glow_enabled { 0.14 } else { 0.0 },
+                ))),
+                border: Border {
+                    radius: Radius::from(18.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            text(if next_line.is_empty() { " ".to_string() } else { next_line })
+                .size(20)
+                .font(theme::font_medium())
+                .align_x(Alignment::Center)
+                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.50)),
+        ]
+        .spacing(12)
+        .max_width(860.0)
+        .align_x(Alignment::Center)
+        .into()
+    } else {
+        container(
+            text(if app.lyrics_loading {
+                if app.settings.language == rytm_core::AppLanguage::Czech {
+                    "Načítám synchronizované texty..."
+                } else {
+                    "Loading synced lyrics..."
+                }
+            } else if app.settings.language == rytm_core::AppLanguage::Czech {
+                "Texty nejsou pro tuto skladbu k dispozici"
+            } else {
+                "No synced lyrics for this track"
+            })
+            .size(14)
+            .font(theme::font_medium())
+            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.44)),
+        )
+        .padding([14, 22])
+        .into()
+    };
+
+    let viz_accent = match app.settings.visualizer_color_mode {
+        rytm_core::VisualizerColorMode::AppAccent => pal.accent,
+        _ => pal.m3.primary,
+    };
+    let viz_el: Element<'_, Message> = if app.settings.visualizer_bars_enabled {
+        SpectrumStrip::new(
+            app.spectrum_bands,
+            app.spectrum_peaks,
+            viz_accent,
+            is_playing,
+            640.0,
+            (app.settings.visualizer_height.clamp(28, 72) + 12) as f32,
+        )
+        .with_config(
+            app.settings.visualizer_style,
+            app.settings.visualizer_color_mode,
+            app.settings.visualizer_bar_count.max(24),
+            app.settings.visualizer_sensitivity,
+            app.settings.visualizer_peak_caps,
+        )
+        .view()
+    } else {
+        space::vertical().height(16).into()
+    };
+
+    let progress = (app.position_ms as f32 / app.duration_ms.max(1) as f32).clamp(0.0, 1.0);
+    let seek = row![
+        text(format_duration_ms(app.position_ms))
+            .size(11.5)
+            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.65)),
+        crate::widgets::SeekBar::new(progress, pal.m3.primary, 14.0, Message::SeekRatio)
+            .with_duration(if app.settings.show_seekbar_tooltip { app.duration_ms } else { 0 })
+            .view(),
+        text(format_duration_ms(app.duration_ms))
+            .size(11.5)
+            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.65)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .width(Length::Fixed(520.0));
+
+    let play_icon = if is_playing {
+        icons::pause(22.0, Color::from_rgb(0.05, 0.05, 0.06))
+    } else {
+        icons::play(22.0, Color::from_rgb(0.05, 0.05, 0.06))
+    };
+
+    let controls = row![
+        button(
+            container(icons::skip_back(20.0, TEXT_PRIMARY))
+                .width(42)
+                .height(42)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .on_press(Message::PrevTrack)
+        .style(theme::ghost_button_style)
+        .padding(0),
+        button(
+            container(play_icon)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .on_press(Message::TogglePlayPause)
+        .style(theme::play_circle_button_style(Color::WHITE))
+        .width(56)
+        .height(56)
+        .padding(0),
+        button(
+            container(icons::skip_forward(20.0, TEXT_PRIMARY))
+                .width(42)
+                .height(42)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .on_press(Message::NextTrack)
+        .style(theme::ghost_button_style)
+        .padding(0),
+    ]
+    .spacing(18)
+    .align_y(Alignment::Center);
+
+    let center_stage = column![
+        hero_art,
+        column![
+            text(title)
+                .size(24)
+                .font(theme::font_bold())
+                .align_x(Alignment::Center)
+                .color(TEXT_PRIMARY),
+            text(artist)
+                .size(14)
+                .font(theme::font_medium())
+                .align_x(Alignment::Center)
+                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.68)),
+        ]
+        .spacing(3)
+        .align_x(Alignment::Center),
+        space::vertical().height(6),
+        lyric_col,
+        space::vertical().height(10),
+        viz_el,
+        seek,
+        controls,
+    ]
+    .spacing(14)
+    .align_x(Alignment::Center)
+    .padding([0, 32]);
+
+    let foreground = column![
+        top_bar,
+        container(center_stage)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let mesh = MeshBackdrop::new(
+        pal.ambient,
+        app.anim.mesh_phase,
+        (app.settings.mesh_backdrop_intensity * 1.35).clamp(0.45, 1.0),
+        app.anim.bass_energy * app.settings.bass_reactive_intensity,
+    )
+    .view();
+
+    let dark_scrim = container(space::horizontal())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.02, 0.02, 0.04, 0.56))),
+            ..Default::default()
+        });
+
+    if let Some(h) = blurred_handle {
+        container(
+            stack![
+                image(h)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Cover),
+                mesh,
+                dark_scrim,
+                foreground,
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .into()
+    } else {
+        container(
+            stack![mesh, dark_scrim, foreground]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(pal.now_playing_bg(0.0)),
+            ..Default::default()
+        })
+        .into()
     }
 }

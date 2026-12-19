@@ -4,8 +4,8 @@ use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 use rytm_audio::SPECTRUM_BANDS;
 use rytm_core::{VisualizerColorMode, VisualizerStyle};
 
-/// Configurable real-time FFT spectrum visualizer supporting 4 visual styles
-/// (`Bars`, `Mirror`, `GlowWave`, `Blocks`) and 4 color modes (`AlbumAccent`, `AppAccent`, `Rainbow`, `Monochrome`).
+/// Configurable real-time FFT spectrum visualizer supporting 5 visual styles
+/// (`Bars`, `Mirror`, `GlowWave`, `Blocks`, `Waveform`) and 4 color modes (`AlbumAccent`, `AppAccent`, `Rainbow`, `Monochrome`).
 pub struct SpectrumStrip {
     bands: [f32; SPECTRUM_BANDS],
     peaks: [f32; SPECTRUM_BANDS],
@@ -251,6 +251,70 @@ impl<Message> canvas::Program<Message> for SpectrumStrip {
                         }
                     }
                 }
+            }
+            VisualizerStyle::Waveform => {
+                let mid = h * 0.5;
+                let pts = (count * 2).max(32);
+                let step = w / (pts - 1) as f32;
+                let amp_max = (mid - 3.0).max(4.0);
+                let sample_env = |i: usize| -> (f32, f32) {
+                    let frac = i as f32 / (pts - 1) as f32;
+                    let idx_f = frac * (count.saturating_sub(1) as f32);
+                    let lv = (sample_band(&self.bands, idx_f.round() as usize, count) * self.sensitivity)
+                        .clamp(0.0, 1.0);
+                    let wave = (frac * 14.0 + self.bands[0] * 8.0 + self.bands[3] * 5.0).sin();
+                    let env = (frac * std::f32::consts::PI).sin().powf(0.45);
+                    let y_off = lv * amp_max * env * (0.62 + 0.38 * wave.abs());
+                    (y_off, lv)
+                };
+
+                // Filled symmetrical reactive ribbon
+                let ribbon = Path::new(|b| {
+                    b.move_to(Point::new(0.0, mid));
+                    for i in 0..pts {
+                        let (off, _) = sample_env(i);
+                        b.line_to(Point::new(i as f32 * step, mid - off.max(1.0)));
+                    }
+                    for i in (0..pts).rev() {
+                        let (off, _) = sample_env(i);
+                        b.line_to(Point::new(i as f32 * step, mid + off.max(1.0)));
+                    }
+                    b.close();
+                });
+
+                // Upper & lower oscilloscope curves
+                let upper = Path::new(|b| {
+                    for i in 0..pts {
+                        let (off, _) = sample_env(i);
+                        let p = Point::new(i as f32 * step, mid - off.max(0.8));
+                        if i == 0 { b.move_to(p); } else { b.line_to(p); }
+                    }
+                });
+                let lower = Path::new(|b| {
+                    for i in 0..pts {
+                        let (off, _) = sample_env(i);
+                        let p = Point::new(i as f32 * step, mid + off.max(0.8));
+                        if i == 0 { b.move_to(p); } else { b.line_to(p); }
+                    }
+                });
+
+                let center_line = Path::line(Point::new(0.0, mid), Point::new(w, mid));
+                frame.fill(
+                    &ribbon,
+                    self.bar_color(count / 2, count, 0.45, if self.playing { 0.24 } else { 0.10 }),
+                );
+                let outer_glow = self.bar_color(count / 2, count, 0.9, if self.playing { 0.36 } else { 0.12 });
+                let core_col = self.bar_color(count / 2, count, 1.0, if self.playing { 0.96 } else { 0.36 });
+                frame.stroke(&upper, Stroke::default().with_color(outer_glow).with_width(4.5));
+                frame.stroke(&lower, Stroke::default().with_color(outer_glow).with_width(4.5));
+                frame.stroke(&upper, Stroke::default().with_color(core_col).with_width(1.7));
+                frame.stroke(&lower, Stroke::default().with_color(core_col).with_width(1.3));
+                frame.stroke(
+                    &center_line,
+                    Stroke::default()
+                        .with_color(Color::from_rgba(1.0, 1.0, 1.0, if self.playing { 0.16 } else { 0.10 }))
+                        .with_width(1.0),
+                );
             }
             VisualizerStyle::Bars => {
                 for i in 0..count {

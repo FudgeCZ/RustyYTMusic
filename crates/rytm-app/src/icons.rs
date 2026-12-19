@@ -354,6 +354,46 @@ pub fn clock<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
     )
 }
 
+pub fn bar_chart<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="20" x2="6" y2="14"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="18" y1="20" x2="18" y2="10"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn shrink<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn grid_icon<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn list_icon<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/></svg>"#,
+        size,
+        color,
+    )
+}
+
+pub fn mode_switch<'a>(size: f32, color: Color) -> Svg<'a, Theme> {
+    icon_svg(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2.5"/><line x1="3" y1="11" x2="21" y2="11"/></svg>"#,
+        size,
+        color,
+    )
+}
+
 pub fn yt_music_logo<'a>(size: f32) -> Svg<'a, Theme> {
     svg(svg::Handle::from_memory(
         br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="15" fill="#FF0033"/><circle cx="16" cy="16" r="9.6" fill="none" stroke="#FFFFFF" stroke-width="1.6"/><path d="M13.2 11.4 21 16l-7.8 4.6V11.4z" fill="#FFFFFF"/></svg>"##,

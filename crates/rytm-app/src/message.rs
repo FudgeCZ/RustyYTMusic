@@ -12,6 +12,7 @@ pub enum Route {
     Explore,
     Search,
     Library,
+    Recap,
     Playlist(String),
     Artist(String),
     LyricsFull,
@@ -53,6 +54,13 @@ pub enum SearchTab {
     Albums,
     Artists,
     Playlists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtistDiscogFilter {
+    All,
+    Albums,
+    Singles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +111,8 @@ pub enum Message {
     CloseWindow(window::Id),
     ToggleMiniPlayer,
     CloseMiniPlayer,
+    CycleMiniPlayerMode,
+    SetMiniPlayerMode(rytm_core::MiniPlayerMode),
 
     // Navigation & Layout
     Navigate(Route),
@@ -110,6 +120,7 @@ pub enum Message {
     NavForward,
     ToggleSidebar,
     ToggleNowPlaying,
+    ToggleZenMode,
     OpenNowPlayingTab(NowPlayingTab),
     CloseNowPlaying,
     SelectQueueFilter(QueueFilterChip),
@@ -117,6 +128,9 @@ pub enum Message {
     SettingsFilterChanged(String),
     SelectSearchTab(SearchTab),
     SelectLibraryTab(LibraryTab),
+    SetLibraryGridMode(bool),
+    SetArtistDiscogFilter(ArtistDiscogFilter),
+    SetRecapRange(rytm_core::RecapRange),
 
     // Search & Moods
     SearchInputChanged(String),
@@ -156,6 +170,10 @@ pub enum Message {
     PlayContext {
         tracks: Vec<Track>,
         start_index: usize,
+        label: Option<String>,
+    },
+    ShufflePlayContext {
+        tracks: Vec<Track>,
         label: Option<String>,
     },
     PlayNext(Track),
@@ -294,6 +312,10 @@ pub enum Message {
     ToggleSmoothScroll(bool),
     SetSmoothScrollSpeed(f32),
     SetSmoothScrollDamping(f32),
+    ToggleMeshBackdrop(bool),
+    SetMeshBackdropIntensity(f32),
+    ToggleBassReactiveGlow(bool),
+    SetBassReactiveIntensity(f32),
     SetBackdropBrightness(f32),
     ToggleShowHomeGreeting(bool),
     ToggleShowHomeQuickGrid(bool),
@@ -372,6 +394,7 @@ pub enum ShortcutAction {
     ToggleMute,
     ToggleLike,
     FocusSearch,
+    ToggleZen,
     Escape,
 }
 

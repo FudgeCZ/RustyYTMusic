@@ -29,8 +29,11 @@ Clean Material 3 / Spotify-inspired layout, dynamic album-art theming, centered 
 - **YouTube Music Account Sync** — Sign in via embedded WebView2 popup, import from YouTube Music Desktop App, or paste a `Cookie` header. Credentials are encrypted locally with **Windows DPAPI** (`%LOCALAPPDATA%\RustyYTMusic\auth.dpapi`).
 - **Material 3 Dynamic Colors** — Extracts dominant hues from each album cover and smoothly generates tonal palettes (plus presets like Dark, OLED, Material You, and custom hex accents).
 - **Centered Synced Lyrics** — Smoothly animated 60fps scrolling that keeps the active line centered, with per-track and global timing offset controls (`-0.25s` / `Reset` / `+0.25s`).
-- **Real-Time Audio-Reactive Visualizer** — Pure-Rust 512-point radix-2 FFT with customizable styles (`Bars`, `Mirror`, `Glow Wave`, `Blocks`), color modes (`Album Accent`, `App Accent`, `Rainbow`, `Monochrome`), bar count, height, sensitivity, peak-hold caps, decay speed, and an optional mini strip in the bottom player bar — plus a live preview right in Settings.
-- **Smooth Atmosphere & Customization** — VSync-locked inertial smooth scrolling everywhere (tunable speed & snappiness), critically damped spring lyrics with crossfade & glow toggles, multi-pass Gaussian-blurred album backdrop with brightness control, Home/Explore layout toggles, floating seekbar hover timestamp tooltip, animated shimmer loading placeholders, and 2×2 playlist cover collages.
+- **Real-Time Audio-Reactive Visualizer** — Pure-Rust 512-point radix-2 FFT with customizable styles (`Bars`, `Mirror`, `Glow Wave`, `LED Blocks`, `Waveform`), color modes (`Album M3`, `App Accent`, `Rainbow`, `Monochrome`), bar count, height, sensitivity, peak-hold caps, decay speed, and an optional mini strip in the bottom player bar — plus a live preview right in Settings.
+- **Apple Music-Style Atmosphere & Zen Mode (`F11`)** — GPU-rendered drifting multi-blob album-color mesh backdrop, live bass-reactive aura glow pulsing behind the cover art, distraction-free fullscreen **Zen Theater** karaoke mode, VSync-locked inertial smooth scrolling, and critically damped spring lyrics.
+- **3-Mode Floating Mini Player** — Always-on-top blurred-art glass widget with live mini FFT bars and instant switching between `Compact`, `Expanded` (with synced lyrics), and sleek `Lyric Pill` bar modes.
+- **Personal Listening Recap & Stats** — Dedicated **Recap** tab computed 100% locally from your SQLite play history with `7 Days` / `30 Days` / `All Time` filters, KPI streak cards, timezone-aware 7-day & 24-hour listening charts, Top Artists, and Top Tracks.
+- **Redesigned Search, Artist & Library** — Spotify-style split Top Result hero + Songs list with shimmer loading skeletons, blurred-banner Artist pages with numbered Popular rows & filterable discography, and Library stats strip with Grid/List toggle.
 - **Smart Playback & Auto Song/Video Switching** — Priority queue vs. context queue, smart shuffle/unshuffle, repeat modes, radio autoplay, automatic background discovery of matching `Song ↔ Video` audio variants, and prefetching of the next 2 tracks' streams and artwork.
 - **Built-in Audio DSP** — 5-band biquad EQ with presets, crossfade, gapless preloading, loudness normalization (LUFS), playback speed, and sleep timer.
 - **Fast Parallel Stream Resolution** — 20-minute in-memory URL cache plus concurrent multi-client race (`ANDROID_VR`, `IOS`, `TV_EMBEDDED`) with automatic `yt-dlp` fallback.
@@ -52,7 +55,8 @@ Clean Material 3 / Spotify-inspired layout, dynamic album-art theming, centered 
 | `L` | Like / Unlike current track |
 | `Ctrl+K` / `Ctrl+F` | Focus search bar |
 | `Ctrl+←` / `Ctrl+→` | Previous / Next track |
-| `Esc` | Close context menu, popover, or Now Playing |
+| `F11` | Toggle Zen Theater (fullscreen lyrics & visualizer) |
+| `Esc` | Exit Zen Theater, or close context menu / popover / Now Playing |
 
 ---
 

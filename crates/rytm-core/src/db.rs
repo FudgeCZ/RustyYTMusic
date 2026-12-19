@@ -1,4 +1,8 @@
-use crate::models::{AppSettings, LyricsData, PlaylistDetail, PlaylistSummary, Track};
+use crate::models::{
+    AppSettings, LyricsData, PlaylistDetail, PlaylistSummary, RecapArtistStat, RecapStats,
+    RecapTrackStat, Track,
+};
+use std::collections::{BTreeSet, HashMap};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
@@ -546,6 +550,179 @@ impl Database {
         )?;
         Ok(())
     }
+
+    // ---- Listening Recap / Stats ----
+    pub fn compute_recap(&self, days: Option<i64>, local_offset_secs: i64) -> RecapStats {
+        let now = now_unix();
+        let cutoff = days.map(|d| now.saturating_sub(d.max(1) * 86_400)).unwrap_or(0);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT track_json, played_at FROM play_history WHERE played_at >= ?1 ORDER BY played_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return RecapStats::default(),
+        };
+
+        let mut total_plays = 0usize;
+        let mut total_duration_ms = 0u64;
+        let mut track_map: HashMap<String, RecapTrackStat> = HashMap::new();
+        let mut artist_map: HashMap<String, RecapArtistStat> = HashMap::new();
+        let mut hourly_plays = [0usize; 24];
+        let mut daily_counts: HashMap<i64, usize> = HashMap::new();
+        let mut active_days = BTreeSet::new();
+
+        let rows = stmt
+            .query_map(params![cutoff], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+            .ok();
+        if let Some(rows) = rows {
+            for item in rows.flatten() {
+                let (json, ts) = item;
+                let Ok(track) = serde_json::from_str::<Track>(&json) else {
+                    continue;
+                };
+                total_plays += 1;
+                let dur = if track.duration_ms > 0 {
+                    track.duration_ms
+                } else {
+                    195_000
+                };
+                total_duration_ms = total_duration_ms.saturating_add(dur);
+
+                let local_ts = ts.saturating_add(local_offset_secs);
+                let day_idx = local_ts.div_euclid(86_400);
+                let hour = (local_ts.rem_euclid(86_400) / 3_600) as usize;
+                if hour < 24 {
+                    hourly_plays[hour] += 1;
+                }
+                *daily_counts.entry(day_idx).or_insert(0) += 1;
+                active_days.insert(day_idx);
+
+                track_map
+                    .entry(track.video_id.clone())
+                    .and_modify(|e| {
+                        e.play_count += 1;
+                        e.total_ms = e.total_ms.saturating_add(dur);
+                    })
+                    .or_insert_with(|| RecapTrackStat {
+                        track: track.clone(),
+                        play_count: 1,
+                        total_ms: dur,
+                    });
+
+                if track.artists.is_empty() {
+                    let key = "unknown artist".to_string();
+                    artist_map
+                        .entry(key)
+                        .and_modify(|e| {
+                            e.play_count += 1;
+                            e.total_ms = e.total_ms.saturating_add(dur);
+                        })
+                        .or_insert_with(|| RecapArtistStat {
+                            name: "Unknown Artist".into(),
+                            browse_id: None,
+                            thumbnail_url: track.thumbnail_url.clone(),
+                            play_count: 1,
+                            total_ms: dur,
+                        });
+                } else {
+                    for a in &track.artists {
+                        let clean = a.name.trim();
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        let key = clean.to_lowercase();
+                        artist_map
+                            .entry(key)
+                            .and_modify(|e| {
+                                e.play_count += 1;
+                                e.total_ms = e.total_ms.saturating_add(dur);
+                                if e.browse_id.is_none() && a.browse_id.is_some() {
+                                    e.browse_id = a.browse_id.clone();
+                                }
+                                if e.thumbnail_url.is_none() && track.thumbnail_url.is_some() {
+                                    e.thumbnail_url = track.thumbnail_url.clone();
+                                }
+                            })
+                            .or_insert_with(|| RecapArtistStat {
+                                name: clean.to_string(),
+                                browse_id: a.browse_id.clone(),
+                                thumbnail_url: track.thumbnail_url.clone(),
+                                play_count: 1,
+                                total_ms: dur,
+                            });
+                    }
+                }
+            }
+        }
+
+        // Compute streaks across calendar days
+        let today_idx = now.saturating_add(local_offset_secs).div_euclid(86_400);
+        let mut current_streak_days = 0usize;
+        let mut cursor = if active_days.contains(&today_idx) {
+            today_idx
+        } else {
+            today_idx - 1
+        };
+        while active_days.contains(&cursor) {
+            current_streak_days += 1;
+            cursor -= 1;
+        }
+        let mut longest_streak_days = 0usize;
+        let mut run = 0usize;
+        let mut prev_day: Option<i64> = None;
+        for &d in &active_days {
+            if prev_day == Some(d - 1) {
+                run += 1;
+            } else {
+                run = 1;
+            }
+            if run > longest_streak_days {
+                longest_streak_days = run;
+            }
+            prev_day = Some(d);
+        }
+
+        let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let mut daily_plays = Vec::with_capacity(7);
+        for offset in (0..7).rev() {
+            let d = today_idx - offset;
+            let wd = weekdays[(d + 4).rem_euclid(7) as usize];
+            let label = if offset == 0 { "Today".to_string() } else { wd.to_string() };
+            daily_plays.push((label, *daily_counts.get(&d).unwrap_or(&0)));
+        }
+
+        let unique_tracks = track_map.len();
+        let unique_artists = artist_map.len();
+
+        let mut top_tracks: Vec<RecapTrackStat> = track_map.into_values().collect();
+        top_tracks.sort_by(|a, b| b.play_count.cmp(&a.play_count).then(b.total_ms.cmp(&a.total_ms)));
+        top_tracks.truncate(12);
+
+        let mut top_artists: Vec<RecapArtistStat> = artist_map.into_values().collect();
+        top_artists.sort_by(|a, b| b.play_count.cmp(&a.play_count).then(b.total_ms.cmp(&a.total_ms)));
+        top_artists.truncate(10);
+
+        let peak_hour = hourly_plays
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c > 0)
+            .max_by_key(|(_, c)| *c)
+            .map(|(h, _)| h);
+
+        RecapStats {
+            total_plays,
+            total_duration_ms,
+            unique_tracks,
+            unique_artists,
+            current_streak_days,
+            longest_streak_days,
+            top_tracks,
+            top_artists,
+            daily_plays,
+            hourly_plays,
+            peak_hour,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -578,5 +755,43 @@ mod tests {
             .unwrap();
         assert_eq!(evicted.len(), 1);
         assert_eq!(db.audio_cache_size_bytes(), 800);
+    }
+
+    #[test]
+    fn compute_recap_aggregates_history() {
+        let db = Database::open_in_memory().unwrap();
+        let t1 = Track {
+            video_id: "v1".into(),
+            counterpart_video_id: None,
+            title: "Song One".into(),
+            artists: vec![crate::models::ArtistRef { name: "Alpha".into(), browse_id: Some("UC1".into()) }],
+            album: None,
+            duration_ms: 180_000,
+            thumbnail_url: Some("https://example.com/1.jpg".into()),
+            is_explicit: false,
+            like_status: crate::models::LikeStatus::Indifferent,
+            loudness_db: None,
+            video_type: crate::models::MusicVideoType::AtvSong,
+            playlist_set_video_id: None,
+            offline_path: None,
+        };
+        let mut t2 = t1.clone();
+        t2.video_id = "v2".into();
+        t2.title = "Song Two".into();
+        t2.artists = vec![crate::models::ArtistRef { name: "Beta".into(), browse_id: None }];
+        db.record_play(&t1).unwrap();
+        db.record_play(&t1).unwrap();
+        db.record_play(&t2).unwrap();
+
+        let stats = db.compute_recap(Some(7), 0);
+        assert_eq!(stats.total_plays, 3);
+        assert_eq!(stats.total_duration_ms, 540_000);
+        assert_eq!(stats.unique_tracks, 2);
+        assert_eq!(stats.unique_artists, 2);
+        assert_eq!(stats.current_streak_days, 1);
+        assert_eq!(stats.top_tracks[0].track.video_id, "v1");
+        assert_eq!(stats.top_tracks[0].play_count, 2);
+        assert_eq!(stats.top_artists[0].name, "Alpha");
+        assert_eq!(stats.daily_plays.len(), 7);
     }
 }
