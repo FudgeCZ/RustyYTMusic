@@ -1,0 +1,15 @@
+/target
+/dist
+**/*.rs.bk
+*.pdb
+*.dpapi
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.*
+cookies.txt
+/tools/self_test_*
+/tools/screenshots
+/graphify-out
+/crates/rytm-app/src/bin

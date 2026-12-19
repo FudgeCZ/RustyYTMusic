@@ -1,0 +1,1249 @@
+use crate::app::App;
+use crate::i18n;
+use crate::icons;
+use crate::message::{ContextMenuTarget, Message, NowPlayingTab, QueueFilterChip};
+use crate::theme::{self, SPOTIFY_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::widgets::EqBars;
+use iced::border::Radius;
+use iced::mouse;
+use iced::widget::canvas::{self, Canvas, Geometry, Path};
+use iced::widget::{
+    button, column, container, image, mouse_area, row, rule, scrollable, space, stack, text,
+};
+use iced::gradient::Linear;
+use iced::{
+    Alignment, Background, Border, Color, ContentFit, Element, Gradient, Length, Point, Radians,
+    Rectangle, Renderer, Size, Theme,
+};
+use rytm_audio::PlaybackState;
+use rytm_core::{LikeStatus, LyricsAlign, MusicVideoType, Track, format_duration_ms};
+
+/// Super-clean slide-up Full Now Playing / Watch screen modeled directly on the user's reference:
+/// - Left: Large ambient-lit album cover with `[Song | Video]` segmented pill above it.
+/// - Right: Minimal underline tab bar (`UP NEXT` | `LYRICS` | `RELATED`) with animated sliding
+///   indicator, context title + `Save` pill, white active filter chips, and borderless track list.
+pub fn view(app: &App) -> Element<'_, Message> {
+    let pal = app.palette();
+    let s = i18n::tr(app.settings.language);
+    let bg = pal.now_playing_bg(0.0);
+
+    // Full-bleed Gaussian-blurred album cover backdrop (zero speckles/noise!)
+    let blurred_handle = app
+        .queue
+        .current
+        .as_ref()
+        .and_then(|t| t.thumbnail_url.as_ref())
+        .and_then(|u| app.art_blurred.get(u))
+        .cloned();
+
+    // ---- Close / Collapse bar at top-right ----
+    let collapse_btn = button(
+        container(icons::arrow_down(18.0, TEXT_SECONDARY))
+            .width(34)
+            .height(34)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .on_press(Message::CloseNowPlaying)
+    .style(theme::ghost_button_style)
+    .padding(0);
+
+    // ---- LEFT COLUMN: [Song | Video] segmented pill + huge album cover ----
+    let left_col: Element<'_, Message> = if let Some(track) = &app.queue.current {
+        let is_video = track.video_type == MusicVideoType::OmvVideo;
+        let has_counterpart = track.counterpart_video_id.is_some();
+
+        let song_video_pill = container(
+            row![
+                button(
+                    text(s.song)
+                        .size(12)
+                        .font(theme::font_medium())
+                        .color(if !is_video { TEXT_PRIMARY } else { TEXT_SECONDARY }),
+                )
+                .on_press_maybe((has_counterpart && is_video).then_some(Message::SwitchSongVideoVariant))
+                .style(move |_, status| {
+                    let active = !is_video;
+                    button::Style {
+                        background: Some(Background::Color(if active {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                        } else if matches!(status, button::Status::Hovered) {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                        } else {
+                            Color::TRANSPARENT
+                        })),
+                        text_color: if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        border: Border {
+                            radius: Radius::from(16.0),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                })
+                .padding([6, 18]),
+                button(
+                    text(s.video)
+                        .size(12)
+                        .font(theme::font_medium())
+                        .color(if is_video {
+                            TEXT_PRIMARY
+                        } else if has_counterpart {
+                            TEXT_SECONDARY
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.28)
+                        }),
+                )
+                .on_press_maybe((has_counterpart && !is_video).then_some(Message::SwitchSongVideoVariant))
+                .style(move |_, status| {
+                    let active = is_video;
+                    button::Style {
+                        background: Some(Background::Color(if active {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                        } else if matches!(status, button::Status::Hovered) {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                        } else {
+                            Color::TRANSPARENT
+                        })),
+                        text_color: if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                        border: Border {
+                            radius: Radius::from(16.0),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                })
+                .padding([6, 18]),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+        )
+        .padding(3)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.42))),
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.09),
+                width: 1.0,
+                radius: Radius::from(20.0),
+            },
+            ..Default::default()
+        });
+
+        let art_size = 420.0_f32;
+        let art_widget: Element<'_, Message> = track
+            .thumbnail_url
+            .as_ref()
+            .and_then(|u| app.art_cache.get(u))
+            .map(|h| {
+                image(h.clone())
+                    .width(art_size)
+                    .height(art_size)
+                    .border_radius(pal.art_radius.max(10.0))
+                    .content_fit(ContentFit::Cover)
+                    .into()
+            })
+            .unwrap_or_else(|| {
+                container(icons::disc(92.0, Color::from_rgba(1.0, 1.0, 1.0, 0.25)))
+                    .width(art_size)
+                    .height(art_size)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(theme::art_placeholder_style)
+                    .into()
+            });
+
+        // Clean crisp frame with NO speckled wgpu shadow halo & NO breathing wobble
+        let art_frame = container(art_widget).style(move |_| container::Style {
+            border: Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                width: 1.0,
+                radius: Radius::from(pal.art_radius.max(10.0)),
+            },
+            ..Default::default()
+        });
+
+        let liked = track.like_status == LikeStatus::Liked;
+        let is_offline = app.is_track_offline(&track.video_id);
+        let meta_row = row![
+            column![
+                text(theme::truncate_ellipsis(&track.title, 34))
+                    .size(21)
+                    .wrapping(text::Wrapping::None)
+                    .font(theme::font_bold())
+                    .color(TEXT_PRIMARY),
+                text(theme::truncate_ellipsis(&track.artist_display(), 42))
+                    .size(13.5)
+                    .wrapping(text::Wrapping::None)
+                    .font(theme::font_medium())
+                    .color(Color::from_rgba(1.0, 1.0, 1.0, 0.74)),
+            ]
+            .spacing(3)
+            .clip(true)
+            .width(Length::Fill),
+            button(if liked {
+                icons::heart_filled(19.0, pal.accent)
+            } else {
+                icons::heart(19.0, TEXT_SECONDARY)
+            })
+            .on_press(Message::ToggleLike(track.clone()))
+            .style(theme::ghost_button_style)
+            .padding([6, 8]),
+            button(if is_offline {
+                icons::check(18.0, SPOTIFY_GREEN)
+            } else {
+                icons::download(18.0, TEXT_SECONDARY)
+            })
+            .on_press(Message::DownloadOffline(track.clone()))
+            .style(theme::ghost_button_style)
+            .padding([6, 8]),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fixed(420.0));
+
+        column![song_video_pill, space::vertical().height(16), art_frame, meta_row]
+            .spacing(12)
+            .align_x(Alignment::Center)
+            .width(Length::FillPortion(6))
+            .into()
+    } else {
+        column![
+            container(icons::music_note(68.0, Color::from_rgba(1.0, 1.0, 1.0, 0.16)))
+                .width(340)
+                .height(340)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
+                    border: Border {
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                        width: 1.0,
+                        radius: Radius::from(14.0),
+                    },
+                    ..Default::default()
+                }),
+            text(s.nothing_playing)
+                .size(22)
+                .font(theme::font_bold())
+                .color(TEXT_PRIMARY),
+            text(s.pick_song)
+                .size(13)
+                .font(theme::font_regular())
+                .color(TEXT_SECONDARY),
+        ]
+        .spacing(14)
+        .align_x(Alignment::Center)
+        .width(Length::FillPortion(6))
+        .into()
+    };
+
+    // ---- RIGHT COLUMN: Material 3 Segmented Pill Tab Bar (UP NEXT | LYRICS | SIMILAR) ----
+    let m3_prim = pal.m3.primary;
+    let m3_sc = pal.m3.secondary_container;
+
+    let tab_icon_col = |tab: NowPlayingTab| {
+        if app.np_tab == tab {
+            m3_prim
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.56)
+        }
+    };
+
+    let tab_bar = container(
+        row![
+            np_tab_btn(
+                app.np_tab == NowPlayingTab::UpNext,
+                NowPlayingTab::UpNext,
+                s.up_next,
+                icons::queue(14.0, tab_icon_col(NowPlayingTab::UpNext)),
+                pal,
+            ),
+            np_tab_btn(
+                app.np_tab == NowPlayingTab::Lyrics,
+                NowPlayingTab::Lyrics,
+                if app.settings.language == rytm_core::AppLanguage::Czech {
+                    "TEXTY"
+                } else {
+                    "LYRICS"
+                },
+                icons::mic(13.5, tab_icon_col(NowPlayingTab::Lyrics)),
+                pal,
+            ),
+            np_tab_btn(
+                app.np_tab == NowPlayingTab::Related,
+                NowPlayingTab::Related,
+                if app.settings.language == rytm_core::AppLanguage::Czech {
+                    "PODOBNÉ"
+                } else {
+                    "SIMILAR"
+                },
+                icons::radio(14.0, tab_icon_col(NowPlayingTab::Related)),
+                pal,
+            ),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+    )
+    .padding(4)
+    .width(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            m3_sc.r * 0.45,
+            m3_sc.g * 0.45,
+            m3_sc.b * 0.45,
+            0.52,
+        ))),
+        border: Border {
+            color: Color::from_rgba(m3_prim.r, m3_prim.g, m3_prim.b, 0.14),
+            width: 1.0,
+            radius: Radius::from(22.0),
+        },
+        ..Default::default()
+    });
+
+    let underline = SlidingUnderline {
+        pos: app.anim.np_tab_pos,
+        count: 3,
+        color: pal.m3.primary,
+    }
+    .view();
+
+    let tab_body: Element<'_, Message> = match app.np_tab {
+        NowPlayingTab::UpNext => up_next_tab(app),
+        NowPlayingTab::Lyrics => lyrics_tab(app),
+        NowPlayingTab::Related => related_tab(app),
+    };
+
+    let right_col = column![
+        tab_bar,
+        container(underline).padding([0, 14]),
+        space::vertical().height(6),
+        tab_body,
+    ]
+    .spacing(4)
+    .width(Length::FillPortion(5))
+    .height(Length::Fill);
+
+    let top_row = row![space::horizontal(), collapse_btn]
+        .padding([8, 22])
+        .width(Length::Fill);
+
+    let main_split = row![
+        container(left_col)
+            .width(Length::FillPortion(6))
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+        container(right_col)
+            .width(Length::FillPortion(5))
+            .height(Length::Fill)
+            .padding([0, 28]),
+    ]
+    .spacing(12)
+    .height(Length::Fill)
+    .width(Length::Fill);
+
+    // Subtle vertical slide offset during open/close animation!
+    let eased = app.anim.eased_np_open();
+    let top_offset = (1.0 - eased) * 48.0;
+
+    let foreground = container(
+        column![
+            space::vertical().height(Length::Fixed(top_offset)),
+            top_row,
+            main_split,
+        ]
+        .height(Length::Fill)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+
+    let scrim_bg = Background::Gradient(Gradient::Linear(
+        Linear::new(Radians(std::f32::consts::PI))
+            .add_stop(0.0, Color::from_rgba(0.0, 0.0, 0.0, 0.34))
+            .add_stop(0.55, Color::from_rgba(0.0, 0.0, 0.0, 0.48))
+            .add_stop(1.0, Color::from_rgba(0.0, 0.0, 0.0, 0.72)),
+    ));
+
+    if let Some(h) = blurred_handle {
+        container(
+            stack![
+                image(h)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(ContentFit::Cover),
+                container(space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(scrim_bg),
+                        ..Default::default()
+                    }),
+                foreground,
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(|_| container::Style {
+            border: Border {
+                radius: Radius::from(12.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+    } else {
+        foreground
+            .style(move |_| container::Style {
+                background: Some(bg),
+                border: Border {
+                    radius: Radius::from(12.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+    }
+}
+
+fn up_next_tab(app: &App) -> Element<'_, Message> {
+    let pal = app.palette();
+    let s = i18n::tr(app.settings.language);
+    let ctx_name = app
+        .queue
+        .context_label
+        .as_deref()
+        .unwrap_or("Autoplay Mix");
+    let queue_count = app.queue.priority_queue.len() + app.queue.context_queue.len();
+
+    let m3_prim = pal.m3.primary;
+    let m3_pc = pal.m3.primary_container;
+    let m3_on_pc = pal.m3.on_primary_container;
+
+    let header = row![
+        column![
+            row![
+                text(s.playing_from.to_uppercase())
+                    .size(10)
+                    .font(theme::font_semibold())
+                    .color(Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, 0.56)),
+                container(
+                    text(format!("{queue_count}"))
+                        .size(9.5)
+                        .font(theme::font_semibold())
+                        .color(m3_on_pc),
+                )
+                .padding([1, 6])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        m3_pc.r, m3_pc.g, m3_pc.b, 0.55,
+                    ))),
+                    border: Border {
+                        radius: Radius::from(8.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text(ctx_name)
+                .size(15)
+                .font(theme::font_bold())
+                .color(TEXT_PRIMARY),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        button(
+            row![
+                icons::plus(13.0, m3_on_pc),
+                text(s.save)
+                    .size(12)
+                    .font(theme::font_semibold())
+                    .color(m3_on_pc),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::SaveQueueAsLocalPlaylist)
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    m3_pc.r,
+                    m3_pc.g,
+                    m3_pc.b,
+                    if hovered { 0.90 } else { 0.65 },
+                ))),
+                text_color: m3_on_pc,
+                border: Border {
+                    color: Color::from_rgba(m3_prim.r, m3_prim.g, m3_prim.b, 0.25),
+                    width: 1.0,
+                    radius: Radius::from(18.0),
+                },
+                ..Default::default()
+            }
+        })
+        .padding([7, 15]),
+    ]
+    .align_y(Alignment::Center)
+    .padding([6, 8]);
+
+    // Material 3 tonal filter chips matching the album's palette!
+    let chips_def = [
+        (QueueFilterChip::All, s.all),
+        (QueueFilterChip::Familiar, s.familiar),
+        (QueueFilterChip::Discover, s.discover),
+        (QueueFilterChip::Chill, s.chill),
+        (QueueFilterChip::Energetic, s.energetic),
+    ];
+    let mut chips = row![].spacing(7);
+    for (chip, lbl) in chips_def {
+        let active = app.queue_filter == chip;
+        chips = chips.push(
+            button(
+                text(lbl)
+                    .size(11.5)
+                    .font(if active {
+                        theme::font_semibold()
+                    } else {
+                        theme::font_medium()
+                    })
+                    .color(if active {
+                        pal.m3.on_primary
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.80)
+                    }),
+            )
+            .on_press(Message::SelectQueueFilter(chip))
+            .style(move |_, status| {
+                let hovered = matches!(status, button::Status::Hovered);
+                let bg = if active {
+                    Color::from_rgba(m3_prim.r, m3_prim.g, m3_prim.b, if hovered { 1.0 } else { 0.92 })
+                } else if hovered {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: if active { pal.m3.on_primary } else { TEXT_PRIMARY },
+                    border: Border {
+                        radius: Radius::from(16.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            })
+            .padding([6, 13]),
+        );
+    }
+
+    let mut list = column![]
+        .spacing(2)
+        .padding(iced::Padding {
+            top: 0.0,
+            right: 16.0,
+            bottom: 8.0,
+            left: 0.0,
+        });
+
+    // Current track row highlighted cleanly
+    if let Some(cur) = &app.queue.current {
+        list = list.push(
+            row![
+                queue_track_row(app, cur, true, None),
+                space::horizontal().width(Length::Fixed(22.0)),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+        );
+        list = list.push(rule::horizontal(1).style(theme::hairline_rule_style));
+    }
+
+    // Tier 1 Priority Queue ("Next in Queue")
+    if !app.queue.priority_queue.is_empty() {
+        list = list.push(
+            container(
+                row![
+                    text(format!("{} ({})", s.next_in_queue, app.queue.priority_queue.len()))
+                        .size(10)
+                        .color(TEXT_MUTED),
+                    space::horizontal(),
+                    button(text(s.clear_queue).size(10).color(TEXT_SECONDARY))
+                        .on_press(Message::ClearPriorityQueue)
+                        .style(theme::ghost_button_style)
+                        .padding([2, 6]),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 6]),
+        );
+        for (idx, t) in app.queue.priority_queue.iter().enumerate() {
+            list = list.push(
+                row![
+                    queue_track_row(app, t, false, Some(Message::JumpToPriority(idx))),
+                    button(icons::arrow_up(12.0, TEXT_SECONDARY))
+                        .on_press(Message::MovePriorityUp(idx))
+                        .style(theme::ghost_button_style)
+                        .padding([4, 4]),
+                    button(icons::arrow_down(12.0, TEXT_SECONDARY))
+                        .on_press(Message::MovePriorityDown(idx))
+                        .style(theme::ghost_button_style)
+                        .padding([4, 4]),
+                    button(icons::close(11.0, TEXT_MUTED))
+                        .on_press(Message::RemovePriority(idx))
+                        .style(theme::ghost_button_style)
+                        .padding([4, 4]),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center),
+            );
+        }
+        list = list.push(rule::horizontal(1).style(theme::hairline_rule_style));
+    }
+
+    // Tier 2 Context Queue / Radio
+    for (idx, t) in app.queue.context_queue.iter().enumerate() {
+        let include = match app.queue_filter {
+            QueueFilterChip::All => true,
+            QueueFilterChip::Familiar => idx % 2 == 0,
+            QueueFilterChip::Discover => idx % 2 == 1,
+            QueueFilterChip::Chill => idx % 3 != 0,
+            QueueFilterChip::Energetic => idx % 3 == 0,
+        };
+        if include {
+            list = list.push(
+                row![
+                    queue_track_row(app, t, false, Some(Message::JumpToContext(idx))),
+                    button(icons::close(11.0, TEXT_MUTED))
+                        .on_press(Message::RemoveContext(idx))
+                        .style(theme::ghost_button_style)
+                        .padding([4, 4]),
+                ]
+                .spacing(2)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+
+    column![
+        header,
+        space::vertical().height(10),
+        scrollable(container(chips).padding(iced::Padding {
+            top: 0.0,
+            right: 8.0,
+            bottom: 8.0,
+            left: 8.0,
+        }))
+        .style(theme::subtle_scrollable_style)
+        .direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(3).scroller_width(3),
+        )),
+        space::vertical().height(8),
+        scrollable(list)
+            .style(theme::subtle_scrollable_style)
+            .height(Length::Fill)
+            .width(Length::Fill),
+    ]
+    .spacing(2)
+    .height(Length::Fill)
+    .into()
+}
+
+fn queue_track_row<'a>(
+    app: &'a App,
+    track: &Track,
+    is_current: bool,
+    on_click: Option<Message>,
+) -> Element<'a, Message> {
+    let pal = app.palette();
+    let is_playing = app.playback_state == PlaybackState::Playing;
+
+    let thumb: Element<'a, Message> = if is_current && app.settings.visualizer_bars_enabled {
+        container(EqBars::new(app.anim.phase, is_playing, Color::WHITE, 18.0).view())
+            .width(44)
+            .height(44)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.10))),
+                border: Border {
+                    radius: Radius::from(6.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+    } else {
+        track
+            .thumbnail_url
+            .as_ref()
+            .and_then(|u| app.art_cache.get(u))
+            .map(|h| {
+                image(h.clone())
+                    .width(44)
+                    .height(44)
+                    .border_radius(5.0)
+                    .content_fit(ContentFit::Cover)
+                    .into()
+            })
+            .unwrap_or_else(|| {
+                container(icons::music_note(14.0, TEXT_MUTED))
+                    .width(44)
+                    .height(44)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(theme::art_placeholder_style)
+                    .into()
+            })
+    };
+
+    let inner = row![
+        thumb,
+        column![
+            text(track.title.clone())
+                .size(13)
+                .font(if is_current {
+                    theme::font_semibold()
+                } else {
+                    theme::font_medium()
+                })
+                .wrapping(text::Wrapping::None)
+                .color(if is_current { Color::WHITE } else { TEXT_PRIMARY }),
+            text(track.artist_display())
+                .size(12)
+                .font(theme::font_regular())
+                .wrapping(text::Wrapping::None)
+                .color(TEXT_SECONDARY),
+        ]
+        .spacing(2)
+        .clip(true)
+        .width(Length::Fill),
+        if app.settings.show_track_durations {
+            let ms = if track.duration_ms > 0 {
+                track.duration_ms
+            } else if is_current {
+                app.duration_ms
+            } else {
+                0
+            };
+            if ms > 0 {
+                text(format_duration_ms(ms))
+                    .size(12)
+                    .color(Color::from_rgba(1.0, 1.0, 1.0, 0.62))
+            } else {
+                text("").size(12)
+            }
+        } else {
+            text("").size(12)
+        },
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
+    let btn = button(inner)
+        .on_press_maybe(on_click)
+        .style(move |_, status| {
+            let bg = if is_current {
+                Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.09)))
+            } else if matches!(status, button::Status::Hovered) {
+                Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06)))
+            } else {
+                None
+            };
+            button::Style {
+                background: bg,
+                text_color: if is_current { pal.accent } else { TEXT_PRIMARY },
+                border: Border {
+                    radius: Radius::from(6.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        })
+        .padding([7, 8])
+        .width(Length::Fill);
+
+    mouse_area(btn)
+        .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Track(
+            track.clone(),
+        )))
+        .into()
+}
+
+fn lyrics_tab(app: &App) -> Element<'_, Message> {
+    let pal = app.palette();
+    let s = i18n::tr(app.settings.language);
+    let align_x = if app.settings.lyrics_align == LyricsAlign::Center {
+        Alignment::Center
+    } else {
+        Alignment::Start
+    };
+    let text_align = if app.settings.lyrics_align == LyricsAlign::Center {
+        iced::alignment::Horizontal::Center
+    } else {
+        iced::alignment::Horizontal::Left
+    };
+
+    let m3_prim = pal.m3.primary;
+    let m3_pc = pal.m3.primary_container;
+    let m3_on_pc = pal.m3.on_primary_container;
+    let m3_sc = pal.m3.secondary_container;
+    let line_ease = app.anim.lyrics_line_ease.clamp(0.0, 1.0);
+
+    let offset_total = app.lyrics_offset_ms + app.settings.lyrics_global_offset_ms;
+    let source_hdr = row![
+        text(
+            app.current_lyrics
+                .as_ref()
+                .map(|l| l.source.label())
+                .unwrap_or(if app.lyrics_loading { "Loading..." } else { s.lyrics })
+        )
+        .size(11.5)
+        .font(theme::font_medium())
+        .color(Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, 0.72)),
+        space::horizontal(),
+        container(
+            row![
+                text(format!("Sync {:+.2}s", offset_total as f32 / 1000.0))
+                    .size(11)
+                    .font(theme::font_medium())
+                    .color(m3_on_pc),
+                button(text("−0.25").size(11).font(theme::font_medium()).color(TEXT_PRIMARY))
+                    .on_press(Message::AdjustLyricsOffset(-250))
+                    .style(theme::ghost_button_style)
+                    .padding([3, 7]),
+                button(text("Reset").size(11).font(theme::font_medium()).color(TEXT_PRIMARY))
+                    .on_press(Message::ResetLyricsOffset)
+                    .style(theme::ghost_button_style)
+                    .padding([3, 7]),
+                button(text("+0.25").size(11).font(theme::font_medium()).color(TEXT_PRIMARY))
+                    .on_press(Message::AdjustLyricsOffset(250))
+                    .style(theme::ghost_button_style)
+                    .padding([3, 7]),
+            ]
+            .spacing(2)
+            .align_y(Alignment::Center),
+        )
+        .padding([3, 8])
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(
+                m3_sc.r, m3_sc.g, m3_sc.b, 0.52,
+            ))),
+            border: Border {
+                color: Color::from_rgba(m3_prim.r, m3_prim.g, m3_prim.b, 0.18),
+                width: 1.0,
+                radius: Radius::from(16.0),
+            },
+            ..Default::default()
+        }),
+    ]
+    .align_y(Alignment::Center)
+    .padding([4, 6]);
+
+    // True half-viewport spacer so FIRST and LAST lyric lines can sit DEAD-CENTER vertically!
+    let half_vp = (app.lyrics_viewport_h * 0.5).max(200.0);
+    let mut lines_col = column![]
+        .spacing(12)
+        .padding(iced::Padding {
+            top: 12.0,
+            right: 18.0,
+            bottom: 12.0,
+            left: 6.0,
+        })
+        .align_x(align_x)
+        .push(space::vertical().height(Length::Fixed(half_vp)));
+    let base_sz = app.settings.lyrics_font_size.clamp(16, 36);
+    let dim_alpha = app.settings.lyrics_past_dim_opacity.clamp(0.15, 0.75);
+
+    if let Some(lyrics) = &app.current_lyrics {
+        let adjusted_ms = app.position_ms as i64 + offset_total;
+        let active_idx = lyrics.active_line_index(adjusted_ms);
+
+        for (i, line) in lyrics.lines.iter().enumerate() {
+            let is_active = active_idx == Some(i);
+            let is_past = active_idx.map(|a| i < a).unwrap_or(false);
+            let dist = active_idx.map(|a| (i as isize - a as isize).unsigned_abs()).unwrap_or(99);
+
+            // Smooth Material 3 depth falloff centered on the active line!
+            let color = if !lyrics.is_synced {
+                Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, 0.90)
+            } else if is_active {
+                let a = 0.78 + 0.22 * line_ease;
+                Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, a)
+            } else if dist == 1 {
+                Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, if is_past { (dim_alpha + 0.14).min(0.72) } else { 0.76 })
+            } else if dist == 2 {
+                Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, if is_past { dim_alpha } else { 0.56 })
+            } else {
+                Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, if is_past { (dim_alpha * 0.75).max(0.22) } else { 0.38 })
+            };
+
+            let label_str = if app.settings.lyrics_show_timestamps && lyrics.is_synced {
+                format!("[{}]  {}", format_duration_ms(line.start_ms), line.text)
+            } else {
+                line.text.clone()
+            };
+
+            let is_instrumental = line.text.trim() == "♪" || line.text.trim().is_empty();
+            let size = (if is_active { base_sz + 3 } else { base_sz.saturating_sub(3) }) as f32;
+            let font = if is_active {
+                theme::font_bold()
+            } else {
+                theme::font_medium()
+            };
+            let el: Element<'_, Message> = if lyrics.is_synced {
+                button(
+                    text(label_str)
+                        .size(size)
+                        .font(font)
+                        .align_x(text_align)
+                        .width(if is_instrumental {
+                            Length::Shrink
+                        } else {
+                            Length::Fill
+                        })
+                        .color(color),
+                )
+                .on_press(Message::SeekMs(line.start_ms))
+                .style(move |_, status| {
+                    let bg = if is_active {
+                        Some(Background::Color(Color::from_rgba(
+                            m3_pc.r,
+                            m3_pc.g,
+                            m3_pc.b,
+                            0.36 + 0.24 * line_ease,
+                        )))
+                    } else if matches!(status, button::Status::Hovered) {
+                        Some(Background::Color(Color::from_rgba(
+                            m3_sc.r, m3_sc.g, m3_sc.b, 0.34,
+                        )))
+                    } else {
+                        None
+                    };
+                    button::Style {
+                        background: bg,
+                        text_color: color,
+                        border: Border {
+                            color: if is_active {
+                                Color::from_rgba(m3_prim.r, m3_prim.g, m3_prim.b, 0.26 * line_ease)
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                            width: if is_active { 1.0 } else { 0.0 },
+                            radius: Radius::from(14.0),
+                        },
+                        ..Default::default()
+                    }
+                })
+                .padding([8, 16])
+                .width(if is_instrumental {
+                    Length::Shrink
+                } else {
+                    Length::Fill
+                })
+                .into()
+            } else {
+                container(
+                    text(label_str)
+                        .size(base_sz.saturating_sub(4) as f32)
+                        .font(theme::font_medium())
+                        .align_x(text_align)
+                        .width(Length::Fill)
+                        .color(color),
+                )
+                .padding([2, 14])
+                .into()
+            };
+
+            lines_col = lines_col.push(el);
+        }
+    } else if !app.lyrics_loading {
+        lines_col = lines_col.push(
+            text(s.no_lyrics)
+                .size(16)
+                .font(theme::font_medium())
+                .color(TEXT_SECONDARY),
+        );
+    }
+
+    lines_col = lines_col.push(space::vertical().height(Length::Fixed(half_vp)));
+
+    column![
+        source_hdr,
+        scrollable(lines_col)
+            .id(crate::app::np_lyrics_scroll_id())
+            .on_scroll(|vp| Message::LyricsViewportChanged {
+                height: vp.bounds().height,
+                width: vp.bounds().width,
+                content_height: vp.content_bounds().height,
+                scroll_y: vp.absolute_offset().y,
+            })
+            .style(theme::subtle_scrollable_style)
+            .height(Length::Fill)
+            .width(Length::Fill),
+    ]
+    .height(Length::Fill)
+    .into()
+}
+
+fn related_tab(app: &App) -> Element<'_, Message> {
+    let pal = app.palette();
+    let m3_prim = pal.m3.primary;
+    let m3_pc = pal.m3.primary_container;
+    let m3_on_pc = pal.m3.on_primary_container;
+
+    // Prefer real YouTube Music MPTRt_* related recommendations; fall back to context_queue
+    let items: Vec<Track> = if !app.related_tracks.is_empty() {
+        app.related_tracks.clone()
+    } else {
+        app.queue
+            .context_queue
+            .iter()
+            .rev()
+            .take(20)
+            .cloned()
+            .collect()
+    };
+
+    let heading = app
+        .queue
+        .current
+        .as_ref()
+        .map(|t| {
+            if app.settings.language == rytm_core::AppLanguage::Czech {
+                format!("Podobné jako {}", theme::truncate_ellipsis(&t.title, 26))
+            } else {
+                format!("Similar to {}", theme::truncate_ellipsis(&t.title, 26))
+            }
+        })
+        .unwrap_or_else(|| "Similar Tracks".into());
+
+    let play_all_items = items.clone();
+    let header = row![
+        column![
+            text(if app.settings.language == rytm_core::AppLanguage::Czech {
+                "DOPORUČENO PRO VÁS"
+            } else {
+                "RECOMMENDED FOR THIS TRACK"
+            })
+            .size(10)
+            .font(theme::font_semibold())
+            .color(Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, 0.56)),
+            text(heading)
+                .size(14.5)
+                .font(theme::font_bold())
+                .color(TEXT_PRIMARY),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        button(
+            row![
+                icons::play(12.0, m3_on_pc),
+                text(if app.settings.language == rytm_core::AppLanguage::Czech {
+                    "Přehrát vše"
+                } else {
+                    "Play All"
+                })
+                .size(11.5)
+                .font(theme::font_semibold())
+                .color(m3_on_pc),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .on_press_maybe((!play_all_items.is_empty()).then_some(Message::PlayContext {
+            tracks: play_all_items,
+            start_index: 0,
+            label: Some("Similar Tracks".into()),
+        }))
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(Color::from_rgba(
+                    m3_pc.r,
+                    m3_pc.g,
+                    m3_pc.b,
+                    if hovered { 0.90 } else { 0.65 },
+                ))),
+                text_color: m3_on_pc,
+                border: Border {
+                    color: Color::from_rgba(m3_prim.r, m3_prim.g, m3_prim.b, 0.25),
+                    width: 1.0,
+                    radius: Radius::from(18.0),
+                },
+                ..Default::default()
+            }
+        })
+        .padding([7, 14]),
+    ]
+    .align_y(Alignment::Center)
+    .padding([6, 8]);
+
+    let mut list = column![]
+        .spacing(3)
+        .padding(iced::Padding {
+            top: 4.0,
+            right: 16.0,
+            bottom: 8.0,
+            left: 0.0,
+        });
+
+    if app.related_loading && items.is_empty() {
+        list = list.push(
+            container(
+                text(if app.settings.language == rytm_core::AppLanguage::Czech {
+                    "Načítám podobné skladby..."
+                } else {
+                    "Loading similar tracks..."
+                })
+                .size(13)
+                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.65)),
+            )
+            .padding([12, 8]),
+        );
+    } else if items.is_empty() {
+        list = list.push(
+            container(
+                text("Start playing any song to load similar recommendations.")
+                    .size(13)
+                    .color(TEXT_MUTED),
+            )
+            .padding([12, 8]),
+        );
+    } else {
+        for (idx, t) in items.iter().enumerate() {
+            list = list.push(queue_track_row(
+                app,
+                t,
+                false,
+                Some(Message::PlayContext {
+                    tracks: items.clone(),
+                    start_index: idx,
+                    label: Some("Similar Tracks".into()),
+                }),
+            ));
+        }
+    }
+
+    column![
+        header,
+        space::vertical().height(6),
+        scrollable(list)
+            .style(theme::subtle_scrollable_style)
+            .height(Length::Fill)
+            .width(Length::Fill),
+    ]
+    .height(Length::Fill)
+    .into()
+}
+
+/// Material 3 segmented pill tab button for `UP NEXT | LYRICS | SIMILAR`.
+fn np_tab_btn<'a>(
+    active: bool,
+    tab: NowPlayingTab,
+    label: &'static str,
+    icon_el: iced::widget::Svg<'a, iced::Theme>,
+    pal: theme::Palette,
+) -> Element<'a, Message> {
+    let m3_prim = pal.m3.primary;
+    let m3_pc = pal.m3.primary_container;
+    let m3_on_pc = pal.m3.on_primary_container;
+    button(
+        container(
+            row![
+                icon_el,
+                text(label)
+                    .size(12)
+                    .font(if active {
+                        theme::font_semibold()
+                    } else {
+                        theme::font_medium()
+                    })
+                    .color(if active {
+                        m3_on_pc
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.68)
+                    }),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding([9, 8]),
+    )
+    .on_press(Message::OpenNowPlayingTab(tab))
+    .style(move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        let bg = if active {
+            Some(Background::Color(Color::from_rgba(
+                m3_pc.r, m3_pc.g, m3_pc.b, 0.72,
+            )))
+        } else if hovered {
+            Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.08)))
+        } else {
+            None
+        };
+        button::Style {
+            background: bg,
+            text_color: if active { m3_on_pc } else { TEXT_SECONDARY },
+            border: Border {
+                color: if active {
+                    Color::from_rgba(m3_prim.r, m3_prim.g, m3_prim.b, 0.28)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if active { 1.0 } else { 0.0 },
+                radius: Radius::from(18.0),
+            },
+            ..Default::default()
+        }
+    })
+    .padding(0)
+    .width(Length::Fill)
+    .into()
+}
+
+/// Crisp sliding underline indicator directly beneath `UP NEXT | LYRICS | SIMILAR`.
+struct SlidingUnderline {
+    pos: f32,
+    count: usize,
+    color: Color,
+}
+
+impl SlidingUnderline {
+    fn view(self) -> Element<'static, Message> {
+        Canvas::new(self)
+            .width(Length::Fill)
+            .height(Length::Fixed(2.5))
+            .into()
+    }
+}
+
+impl canvas::Program<Message> for SlidingUnderline {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let track = Path::rectangle(Point::new(0.0, 1.0), Size::new(bounds.width, 1.0));
+        frame.fill(&track, Color::from_rgba(1.0, 1.0, 1.0, 0.14));
+
+        let seg_w = bounds.width / self.count.max(1) as f32;
+        let x = (self.pos * seg_w).clamp(0.0, (bounds.width - seg_w).max(0.0));
+        let bar = Path::rounded_rectangle(Point::new(x, 0.0), Size::new(seg_w, 2.5), 1.25.into());
+        frame.fill(&bar, self.color);
+
+        vec![frame.into_geometry()]
+    }
+}

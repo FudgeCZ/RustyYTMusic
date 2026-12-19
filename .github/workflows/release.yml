@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Determine version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $v = "${{ inputs.version }}".TrimStart("v")
+          } else {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+          }
+          Write-Output "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p rytm-app
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          Write-Output "ISCC_PATH=$iscc" >> $env:GITHUB_ENV
+
+      - name: Build Windows installer (.exe)
+        shell: pwsh
+        run: |
+          & "$env:ISCC_PATH" "/DMyAppVersion=${{ steps.ver.outputs.version }}" "installer\RustyYTMusic.iss"
+
+      - name: Build portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\portable | Out-Null
+          Copy-Item target\release\rusty-ytmusic.exe dist\portable\
+          Copy-Item LICENSE dist\portable\
+          Copy-Item README.md dist\portable\
+          Compress-Archive -Path dist\portable\* -DestinationPath "dist\RustyYTMusic-Portable-v${{ steps.ver.outputs.version }}-x64.zip" -Force
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "v${{ steps.ver.outputs.version }}"
+          name: "RustyYTMusic v${{ steps.ver.outputs.version }}"
+          generate_release_notes: true
+          files: |
+            dist/RustyYTMusic-Setup-v${{ steps.ver.outputs.version }}.exe
+            dist/RustyYTMusic-Portable-v${{ steps.ver.outputs.version }}-x64.zip

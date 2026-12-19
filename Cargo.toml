@@ -1,0 +1,63 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rytm-core",
+    "crates/rytm-innertube",
+    "crates/rytm-audio",
+    "crates/rytm-windows",
+    "crates/rytm-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["RustyYTMusic Contributors"]
+
+[workspace.dependencies]
+rytm-core = { path = "crates/rytm-core" }
+rytm-innertube = { path = "crates/rytm-innertube" }
+rytm-audio = { path = "crates/rytm-audio" }
+rytm-windows = { path = "crates/rytm-windows" }
+
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.13", features = ["json", "query", "gzip", "brotli", "deflate", "stream", "blocking"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+directories = "6"
+sha1 = "0.11"
+hex = "0.4"
+rand = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+symphonia = { version = "0.6", features = ["aac", "isomp4", "mkv", "mp3", "ogg", "vorbis", "flac", "pcm", "wav", "opt-simd"] }
+cpal = "0.18"
+biquad = "0.6"
+axum = "0.8"
+iced = { version = "0.14", features = ["tokio", "image", "svg", "canvas", "advanced", "fira-sans"] }
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media",
+    "Media_Playback",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.62"
+webview2-com = "0.39"
+tray-icon = "0.28"
+global-hotkey = "0.11"
+discord-rich-presence = "1.1"
+winresource = "0.1"

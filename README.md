@@ -1,0 +1,114 @@
+<div align="center">
+
+# 🎵 RustyYTMusic
+
+**A fast, native Windows desktop client for YouTube Music — built in pure Rust with Iced.**
+
+Clean Material 3 / Spotify-inspired layout, dynamic album-art theming, centered synced lyrics, built-in 5-band EQ, offline downloads, and deep Windows integration — with zero Electron overhead.
+
+[![Release](https://img.shields.io/github/v/release/FudgeCZ/RustyYTMusic?style=flat-square&color=ff4e6a)](https://github.com/FudgeCZ/RustyYTMusic/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/FudgeCZ/RustyYTMusic/ci.yml?branch=main&style=flat-square&label=tests)](https://github.com/FudgeCZ/RustyYTMusic/actions)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-2024%20edition-orange?style=flat-square)](https://www.rust-lang.org/)
+
+</div>
+
+---
+
+## Screenshots
+
+| Home & Material 3 Sidebar | Synced Centered Lyrics | Similar Tracks & Tabs |
+| :---: | :---: | :---: |
+| ![Home](assets/home.png) | ![Now Playing Lyrics](assets/now-playing-lyrics.png) | ![Similar Tracks](assets/now-playing-similar.png) |
+
+---
+
+## Features
+
+- **Native Rust Performance** — Pure Rust audio decoding (`symphonia` + `cpal`) and GPU-accelerated UI (`iced 0.14` / `wgpu`). Fast startup, tiny memory footprint.
+- **YouTube Music Account Sync** — Sign in via embedded WebView2 popup, import from YouTube Music Desktop App, or paste a `Cookie` header. Credentials are encrypted locally with **Windows DPAPI** (`%LOCALAPPDATA%\RustyYTMusic\auth.dpapi`).
+- **Material 3 Dynamic Colors** — Extracts dominant hues from each album cover and smoothly generates tonal palettes (plus presets like Dark, OLED, Material You, and custom hex accents).
+- **Centered Synced Lyrics** — Smoothly animated 60fps scrolling that keeps the active line centered, with per-track and global timing offset controls (`-0.25s` / `Reset` / `+0.25s`).
+- **Spotify-clean Playback & 2-Tier Queue** — Priority queue vs. context queue, smart shuffle/unshuffle, repeat modes, radio autoplay, `Song ↔ Video` audio variant switching, and real `Similar` recommendations.
+- **Built-in Audio DSP** — 5-band biquad EQ with presets, crossfade, gapless preloading, loudness normalization (LUFS), playback speed, and sleep timer.
+- **Fast Parallel Stream Resolution** — 20-minute in-memory URL cache plus concurrent multi-client race (`ANDROID_VR`, `IOS`, `TV_EMBEDDED`) with automatic `yt-dlp` fallback.
+- **Offline Library & LRU Cache** — Download tracks/playlists locally and cap cache size automatically.
+- **Windows Integration** — System tray (minimize-to-tray), global media hotkeys, SMTC media controls, Discord Rich Presence, FluentFlyout-compatible local HTTP bridge (`127.0.0.1:26539`), mini-player window, and custom frameless titlebar.
+- **Bilingual UI** — English and Czech (Čeština).
+- **Automatic Release Update Checker** — Quietly checks GitHub Releases on startup and from **Settings → Storage & Account → Updates & About**.
+
+---
+
+## Installation
+
+### Windows Installer (Recommended)
+1. Download the latest **`RustyYTMusic-Setup-vX.Y.Z.exe`** from [GitHub Releases](https://github.com/FudgeCZ/RustyYTMusic/releases/latest).
+2. Run the installer (per-user install — no administrator rights required).
+3. Launch **Rusty YouTube Music** from the Start Menu or Desktop shortcut.
+
+### Portable ZIP
+Download **`RustyYTMusic-Portable-vX.Y.Z-x64.zip`**, extract anywhere, and run `rusty-ytmusic.exe`.
+
+---
+
+## Building from Source
+
+### Prerequisites
+- Windows 10/11 (x64)
+- [Rust](https://rustup.rs/) (stable, edition 2024)
+- Optional: [Inno Setup 6](https://jrsoftware.org/isinfo.php) (to build the `.exe` installer)
+
+```powershell
+git clone https://github.com/FudgeCZ/RustyYTMusic.git
+cd RustyYTMusic
+
+# Run unit tests
+cargo test --workspace
+
+# Build release executable
+cargo build --release -p rytm-app
+
+# Run
+.\target\release\rusty-ytmusic.exe
+```
+
+### Build the Windows Installer Locally
+```powershell
+& "$env:ProgramFiles(x86)\Inno Setup 6\ISCC.exe" /DMyAppVersion=0.1.0 installer\RustyYTMusic.iss
+```
+The compiled installer is written to `dist\RustyYTMusic-Setup-v0.1.0.exe`.
+
+---
+
+## Automated Releases & Updates
+
+Releases are automated via GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)):
+
+1. Bump `version` in `Cargo.toml` (`[workspace.package]`).
+2. Commit and push a version tag:
+   ```powershell
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+3. GitHub Actions automatically runs tests, builds the release binary, compiles the Inno Setup `.exe` installer + portable `.zip`, and publishes a GitHub Release with generated release notes.
+4. Installed copies of RustyYTMusic automatically detect the new release and offer a one-click download in **Settings → Storage & Account → Updates & About**.
+
+---
+
+## Workspace Architecture
+
+| Crate | Purpose |
+| :--- | :--- |
+| `rytm-core` | Domain models, settings, SQLite database, LRU cache, 2-tier playback queue |
+| `rytm-innertube` | YouTube Music InnerTube API client, `SAPISIDHASH` auth, parsers, lyrics, parallel stream resolver |
+| `rytm-audio` | Audio playback engine (`symphonia`, `cpal`, `biquad` 5-band EQ, crossfade, normalization) |
+| `rytm-windows` | DPAPI credential storage, WebView2 sign-in dialog, tray icon, hotkeys, SMTC, Discord RPC, local HTTP bridge |
+| `rytm-app` | Iced 0.14 desktop UI, dynamic Material 3 theming, animations, i18n, update checker, built-in self-test harness |
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
+
+> **Disclaimer:** RustyYTMusic is an independent open-source project and is not affiliated with, endorsed by, or sponsored by YouTube or Google LLC.

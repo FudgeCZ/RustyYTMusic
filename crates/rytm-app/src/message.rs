@@ -1,0 +1,341 @@
+use iced::window;
+use rytm_core::{
+    AccentMode, AccountInfo, AppLanguage, ArtistDetail, AudioQuality, DiscordRpcFormat, HomeFeed,
+    LikeStatus, LyricsAlign, LyricsData, LyricsProviderPriority, MediaCard, PlaylistDetail,
+    PlaylistSummary, SearchResults, ThemePreset, Track, UiDensity,
+};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    Home,
+    Explore,
+    Search,
+    Library,
+    Playlist(String),
+    Artist(String),
+    LyricsFull,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NowPlayingTab {
+    UpNext,
+    Lyrics,
+    Related,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueueFilterChip {
+    All,
+    Familiar,
+    Discover,
+    Chill,
+    Energetic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsCategory {
+    Appearance,
+    Layout,
+    Animations,
+    AudioEq,
+    Lyrics,
+    Integrations,
+    StorageAccount,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchTab {
+    All,
+    Songs,
+    Videos,
+    Albums,
+    Artists,
+    Playlists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibraryTab {
+    Playlists,
+    LikedSongs,
+    History,
+    Offline,
+    LocalPlaylists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistSort {
+    Default,
+    Title,
+    Artist,
+    Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivePopover {
+    None,
+    AudioDsp,
+    SleepTimer,
+    AuthModal,
+    CreateLocalPlaylist,
+}
+
+#[derive(Debug, Clone)]
+pub enum ContextMenuTarget {
+    Track(Track),
+    Playlist(PlaylistSummary),
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    // Window & Lifecycle
+    Tick,
+    AnimTick,
+    SelfTestScreenshot(String, window::Screenshot),
+    WindowOpened(#[allow(dead_code)] window::Id),
+    WindowClosed(window::Id),
+    MainWindowHwnd(window::Id, isize),
+    MiniWindowHwnd(window::Id, isize),
+    DragWindow(window::Id),
+    MinimizeWindow(window::Id),
+    ToggleMaximize(window::Id),
+    CloseWindow(window::Id),
+    ToggleMiniPlayer,
+    CloseMiniPlayer,
+
+    // Navigation & Layout
+    Navigate(Route),
+    NavBack,
+    NavForward,
+    ToggleSidebar,
+    ToggleNowPlaying,
+    OpenNowPlayingTab(NowPlayingTab),
+    CloseNowPlaying,
+    SelectQueueFilter(QueueFilterChip),
+    SelectSettingsCategory(SettingsCategory),
+    SettingsFilterChanged(String),
+    SelectSearchTab(SearchTab),
+    SelectLibraryTab(LibraryTab),
+
+    // Search & Moods
+    SearchInputChanged(String),
+    SearchSubmit,
+    SearchSuggestionClicked(String),
+    SearchSuggestionsLoaded(Vec<String>),
+    SearchLoaded(Result<SearchResults, String>),
+    HomeLoaded(Result<HomeFeed, String>),
+    ExploreLoaded(Result<HomeFeed, String>),
+    MoodChipSelected(Option<String>),
+
+    // Detail Pages
+    OpenPlaylist(String),
+    OpenArtist(String),
+    OpenCard(MediaCard),
+    PlaylistLoaded(Result<PlaylistDetail, String>),
+    ArtistLoaded(Result<ArtistDetail, String>),
+    LibraryPlaylistsLoaded(Result<Vec<PlaylistSummary>, String>),
+    LikedSongsLoaded(Result<PlaylistDetail, String>),
+
+    // Playlist Search & Sort
+    PlaylistFilterChanged(String),
+    PlaylistSortChanged(PlaylistSort),
+    LibraryFilterChanged(String),
+
+    // Playback & 2-Tier Queue
+    PlayTrack {
+        track: Track,
+        context_label: Option<String>,
+    },
+    PlayContext {
+        tracks: Vec<Track>,
+        start_index: usize,
+        label: Option<String>,
+    },
+    PlayNext(Track),
+    AddToQueue(Track),
+    StartRadio(Track),
+    TogglePlayPause,
+    NextTrack,
+    PrevTrack,
+    SeekRatio(f32),
+    SeekMs(u64),
+    SetVolume(f32),
+    ToggleMute,
+    ToggleShuffle,
+    CycleRepeat,
+    JumpToPriority(usize),
+    JumpToContext(usize),
+    MovePriorityUp(usize),
+    MovePriorityDown(usize),
+    RemovePriority(usize),
+    RemoveContext(usize),
+    ClearPriorityQueue,
+    SaveQueueAsLocalPlaylist,
+    SwitchSongVideoVariant,
+
+    // Async Audio & Radio Results
+    StreamResolved {
+        video_id: String,
+        start_ms: u64,
+        preload: bool,
+        result: Result<ResolvedAudioReady, String>,
+    },
+    RadioLoaded {
+        for_video_id: String,
+        tracks: Vec<Track>,
+        counterpart_video_id: Option<String>,
+        related_browse_id: Option<String>,
+    },
+    RelatedLoaded {
+        for_video_id: String,
+        tracks: Vec<Track>,
+    },
+
+    // Lyrics
+    LyricsLoaded {
+        video_id: String,
+        result: Result<Option<LyricsData>, String>,
+    },
+    AdjustLyricsOffset(i64),
+    ResetLyricsOffset,
+    LyricsViewportChanged {
+        height: f32,
+        width: f32,
+        content_height: f32,
+        scroll_y: f32,
+    },
+
+    // Artwork & Dynamic Colors
+    ArtworkLoaded {
+        url: String,
+        bytes: Vec<u8>,
+    },
+
+    // Likes, Playlists & Offline Downloads
+    ToggleLike(Track),
+    LikeSynced {
+        #[allow(dead_code)]
+        video_id: String,
+        status: LikeStatus,
+        error: Option<String>,
+    },
+    TogglePinPlaylist(PlaylistSummary),
+    DownloadOffline(Track),
+    DownloadPlaylistOffline,
+    OfflineDownloadFinished {
+        video_id: String,
+        result: Result<(PathBuf, u64), String>,
+    },
+    RemoveOffline(String),
+    CreateLocalPlaylistTitleChanged(String),
+    CreateLocalPlaylistSubmit,
+    AddTrackToLocalPlaylist {
+        playlist_id: String,
+        track: Track,
+    },
+
+    // Context Menu & Popovers
+    OpenContextMenu(ContextMenuTarget),
+    CloseContextMenu,
+    SetPopover(ActivePopover),
+    CopyTrackLink(String),
+
+    // Deep Settings & Customization
+    SetThemePreset(ThemePreset),
+    SetAccentMode(AccentMode),
+    CustomHexAccentChanged(String),
+    ApplyCustomHexAccent,
+    SetAmbientGlow(f32),
+    SetCardCornerRadius(f32),
+    SetArtCornerRadius(f32),
+    SetUiDensity(UiDensity),
+    SetLanguage(AppLanguage),
+
+    ToggleFullWidthTopProgress(bool),
+    ToggleShowBtnEq(bool),
+    ToggleShowBtnSleep(bool),
+    ToggleShowBtnLyrics(bool),
+    ToggleShowBtnQueue(bool),
+    ToggleShowBtnMini(bool),
+    ToggleShowTrackDurations(bool),
+    ToggleShowExplicitBadges(bool),
+
+    ToggleAnimationsEnabled(bool),
+    SetAnimationSpeed(f32),
+    ToggleAmbientCrossfade(bool),
+    ToggleArtBreathing(bool),
+    ToggleVisualizerBars(bool),
+
+    ToggleEq(bool),
+    SetEqBand(usize, f32),
+    ApplyEqPreset(String),
+    SetPlaybackSpeed(f32),
+    SetCrossfade(u8),
+    ToggleGapless(bool),
+    ToggleNormalize(bool),
+    SetTargetLufs(f32),
+    ToggleFadeOnPause(bool),
+    SetSleepTimer(Option<u32>),
+    SetAudioQuality(AudioQuality),
+    ToggleAutoplayRadio(bool),
+    ToggleYtDlpFallback(bool),
+
+    SetLyricsFontSize(u16),
+    SetLyricsAlign(LyricsAlign),
+    SetLyricsProviderPriority(LyricsProviderPriority),
+    SetLyricsGlobalOffset(i64),
+    SetLyricsPastDimOpacity(f32),
+    ToggleLyricsShowTimestamps(bool),
+
+    ToggleStartWithWindows(bool),
+    ToggleStartMinimized(bool),
+    ToggleMinimizeToTray(bool),
+    ToggleDiscordRpc(bool),
+    SetDiscordRpcFormat(DiscordRpcFormat),
+    ToggleBridgeEnabled(bool),
+    TogglePearCompat(bool),
+    SetCacheMaxMb(u64),
+    ClearAudioCache,
+    ExportSettingsJson,
+    ImportSettingsJson,
+    ResetSettingsDefaults,
+
+    // Authentication
+    StartGoogleSignIn,
+    GoogleSignInCompleted(Result<String, String>),
+    ImportYtmDesktopCookies,
+    ManualCookieInputChanged(String),
+    SaveManualCookie,
+    SignOut,
+    AccountInfoLoaded(AccountInfo),
+
+    // Updates
+    CheckForUpdates,
+    UpdateCheckFinished(Result<Option<UpdateInfo>, String>),
+    OpenUpdatePage(String),
+    DismissToast,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub html_url: String,
+    pub download_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolvedAudioReady {
+    Local {
+        path: PathBuf,
+        loudness_db: Option<f32>,
+        duration_ms: u64,
+    },
+    Remote {
+        url: String,
+        content_length: Option<u64>,
+        user_agent: Option<String>,
+        loudness_db: Option<f32>,
+        duration_ms: u64,
+    },
+}

@@ -1,0 +1,3021 @@
+use crate::anim::AnimState;
+use crate::message::{
+    ActivePopover, ContextMenuTarget, LibraryTab, Message, NowPlayingTab, PlaylistSort,
+    QueueFilterChip, ResolvedAudioReady, Route, SearchTab, SettingsCategory, UpdateInfo,
+};
+use crate::theme::{self, Palette, TEXT_PRIMARY, extract_dominant_color, parse_hex_color};
+use crate::views;
+use iced::widget::{button, column, container, image, operation, row, scrollable, stack, text};
+use iced::{Alignment, Background, Color, Element, Length, Size, Subscription, Task, Theme, window};
+use rytm_audio::{AudioCommand, AudioEngine, AudioEvent, AudioSourceSpec, PlaybackState};
+use rytm_core::{
+    AccentMode, AccountInfo, AppPaths, AppSettings, ArtistDetail, Database, EqSettings, HomeFeed,
+    LikeStatus, LyricsData, MediaCardKind, MusicVideoType, PlaybackQueue, PlaylistDetail,
+    PlaylistSummary, SearchResults, Track, queue::PrevAction,
+};
+use rytm_innertube::{InnertubeClient, LyricsFetcher, StreamResolver, import_ytm_desktop_cookies};
+use rytm_windows::bridge::BridgeSongPayload;
+use rytm_windows::{
+    BridgeCommand, BridgeServer, DiscordPresence, HotkeyCommand, HotkeyManager, PresenceUpdate,
+    SmtcCommand, SmtcController, SmtcMetadata, TrayCommand, TrayController,
+    apply_win11_window_style, delete_encrypted_cookie, is_window_actually_visible,
+    load_encrypted_cookie, save_encrypted_cookie, set_start_with_windows,
+};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+pub fn np_lyrics_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("np_lyrics_scroll")
+}
+
+pub fn full_lyrics_scroll_id() -> iced::widget::Id {
+    iced::widget::Id::new("full_lyrics_scroll")
+}
+
+pub struct App {
+    pub paths: AppPaths,
+    pub db: Database,
+    pub settings: AppSettings,
+    pub client: InnertubeClient,
+    pub lyrics_fetcher: LyricsFetcher,
+    pub stream_resolver: StreamResolver,
+    pub account: AccountInfo,
+
+    // Windows & UI Shell
+    pub main_window_id: Option<window::Id>,
+    pub main_hwnd: isize,
+    pub mini_window_id: Option<window::Id>,
+    pub main_hidden: bool,
+    last_tray_toggle: Option<Instant>,
+    pub route: Route,
+    pub nav_back: Vec<Route>,
+    pub nav_forward: Vec<Route>,
+    pub now_playing_open: bool,
+    pub np_tab: NowPlayingTab,
+    pub queue_filter: QueueFilterChip,
+    pub settings_cat: SettingsCategory,
+    pub settings_filter: String,
+    pub anim: AnimState,
+    last_anim_instant: Instant,
+    pub search_tab: SearchTab,
+    pub library_tab: LibraryTab,
+    pub popover: ActivePopover,
+    pub context_menu: Option<ContextMenuTarget>,
+    pub toast: Option<(String, Instant)>,
+
+    // Content & Views
+    pub home_feed: HomeFeed,
+    pub home_loading: bool,
+    pub selected_mood_params: Option<String>,
+    pub explore_feed: HomeFeed,
+    pub explore_loading: bool,
+    pub search_query: String,
+    pub search_suggestions: Vec<String>,
+    pub search_results: Option<SearchResults>,
+    pub search_loading: bool,
+    pub active_playlist: Option<PlaylistDetail>,
+    pub active_artist: Option<ArtistDetail>,
+    pub playlist_filter: String,
+    pub playlist_sort: PlaylistSort,
+    pub library_filter: String,
+    pub pinned_playlists: Vec<PlaylistSummary>,
+    pub local_playlists: Vec<PlaylistSummary>,
+    pub remote_playlists: Vec<PlaylistSummary>,
+    pub liked_songs: Vec<Track>,
+    pub play_history: Vec<Track>,
+    pub offline_tracks: Vec<Track>,
+    pub audio_cache_bytes: u64,
+    pub manual_cookie_input: String,
+    pub available_update: Option<UpdateInfo>,
+    pub update_checking: bool,
+    pub update_status: String,
+    pub new_playlist_title: String,
+
+    // Playback, Queue & Lyrics
+    pub queue: PlaybackQueue,
+    pub playback_state: PlaybackState,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub current_lyrics: Option<LyricsData>,
+    pub lyrics_loading: bool,
+    pub lyrics_offset_ms: i64,
+    preloaded_video_id: Option<String>,
+    radio_fetching_for: Option<String>,
+    pub related_tracks: Vec<Track>,
+    pub related_loading: bool,
+    sleep_deadline: Option<Instant>,
+    sleep_end_of_track: bool,
+
+    // Artwork & Dynamic Colors
+    pub art_cache: HashMap<String, image::Handle>,
+    pub art_blurred: HashMap<String, image::Handle>,
+    art_bytes: HashMap<String, Vec<u8>>,
+    art_colors: HashMap<String, Color>,
+    art_inflight: HashSet<String>,
+    last_scrolled_lyric_key: Option<(String, usize)>,
+    pub lyrics_viewport_h: f32,
+    pub lyrics_viewport_w: f32,
+    pub lyrics_content_h: f32,
+
+    // Engines & Native Windows Integrations
+    audio: AudioEngine,
+    audio_rx: mpsc::UnboundedReceiver<AudioEvent>,
+    smtc: Option<SmtcController>,
+    smtc_rx: Option<mpsc::UnboundedReceiver<SmtcCommand>>,
+    tray: Option<TrayController>,
+    hotkeys: Option<HotkeyManager>,
+    discord: DiscordPresence,
+    bridge: Option<BridgeServer>,
+    bridge_rx: Option<mpsc::UnboundedReceiver<BridgeCommand>>,
+    last_smtc_timeline: Instant,
+    pub self_test: Option<crate::self_test::SelfTestRunner>,
+}
+
+impl App {
+    pub fn boot() -> (Self, Task<Message>) {
+        let paths = AppPaths::init().expect("Failed to initialize AppPaths");
+        let db = Database::open(&paths.db_file).expect("Failed to open SQLite DB");
+        let settings = db.load_settings();
+
+        let saved_cookie = load_encrypted_cookie(&paths.auth_file).ok().flatten();
+        let client = InnertubeClient::new(saved_cookie.clone()).expect("HTTP client init failed");
+        let lyrics_fetcher = LyricsFetcher::new(client.clone());
+        let stream_resolver = StreamResolver::new(
+            client.clone(),
+            paths.yt_dlp_path(),
+            settings.yt_dlp_fallback,
+        );
+
+        let (audio, audio_rx) = AudioEngine::spawn();
+        audio.send(AudioCommand::SetVolume(settings.volume));
+        audio.send(AudioCommand::SetMuted(settings.muted));
+        audio.send(AudioCommand::SetEq(settings.eq.clone()));
+        audio.send(AudioCommand::SetSpeed(settings.playback_speed));
+        audio.send(AudioCommand::SetCrossfade(settings.crossfade_secs));
+        audio.send(AudioCommand::SetNormalize(settings.normalize_loudness));
+
+        let tray = TrayController::new().ok();
+        let hotkeys = HotkeyManager::register_defaults().ok();
+        let discord = DiscordPresence::spawn(settings.discord_rpc_enabled);
+
+        let (bridge, bridge_rx) = if settings.bridge_enabled {
+            let (b, rx) = BridgeServer::spawn(settings.bridge_port, settings.pear_compat_bridge);
+            (Some(b), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let mut queue = PlaybackQueue::default();
+        queue.autoplay_radio = settings.autoplay_radio;
+
+        let pinned_playlists = db.list_pinned_playlists();
+        let local_playlists = db.list_local_playlists();
+        let play_history = db.recent_history(80);
+        let offline_tracks = db.list_offline_tracks();
+        let audio_cache_bytes = db.audio_cache_size_bytes();
+
+        let (main_id, open_main) = window::open(window::Settings {
+            size: Size::new(1340.0, 840.0),
+            min_size: Some(Size::new(960.0, 620.0)),
+            decorations: false,
+            resizable: true,
+            position: window::Position::Centered,
+            ..Default::default()
+        });
+
+        let app = Self {
+            paths,
+            db,
+            settings,
+            client: client.clone(),
+            lyrics_fetcher,
+            stream_resolver,
+            account: AccountInfo {
+                signed_in: saved_cookie.is_some(),
+                ..Default::default()
+            },
+            main_window_id: Some(main_id),
+            main_hwnd: 0,
+            mini_window_id: None,
+            main_hidden: false,
+            last_tray_toggle: None,
+            route: Route::Home,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            now_playing_open: false,
+            np_tab: NowPlayingTab::UpNext,
+            queue_filter: QueueFilterChip::All,
+            settings_cat: SettingsCategory::Appearance,
+            settings_filter: String::new(),
+            anim: AnimState::default(),
+            last_anim_instant: Instant::now(),
+            search_tab: SearchTab::All,
+            library_tab: LibraryTab::Playlists,
+            popover: ActivePopover::None,
+            context_menu: None,
+            toast: None,
+            home_feed: HomeFeed::default(),
+            home_loading: true,
+            selected_mood_params: None,
+            explore_feed: HomeFeed::default(),
+            explore_loading: false,
+            search_query: String::new(),
+            search_suggestions: Vec::new(),
+            search_results: None,
+            search_loading: false,
+            active_playlist: None,
+            active_artist: None,
+            playlist_filter: String::new(),
+            playlist_sort: PlaylistSort::Default,
+            library_filter: String::new(),
+            pinned_playlists,
+            local_playlists,
+            remote_playlists: Vec::new(),
+            liked_songs: Vec::new(),
+            play_history,
+            offline_tracks,
+            audio_cache_bytes,
+            manual_cookie_input: String::new(),
+            available_update: None,
+            update_checking: false,
+            update_status: String::new(),
+            new_playlist_title: String::new(),
+            queue,
+            playback_state: PlaybackState::Stopped,
+            position_ms: 0,
+            duration_ms: 0,
+            current_lyrics: None,
+            lyrics_loading: false,
+            lyrics_offset_ms: 0,
+            preloaded_video_id: None,
+            radio_fetching_for: None,
+            related_tracks: Vec::new(),
+            related_loading: false,
+            sleep_deadline: None,
+            sleep_end_of_track: false,
+            art_cache: HashMap::new(),
+            art_blurred: HashMap::new(),
+            art_bytes: HashMap::new(),
+            art_colors: HashMap::new(),
+            art_inflight: HashSet::new(),
+            last_scrolled_lyric_key: None,
+            lyrics_viewport_h: 560.0,
+            lyrics_viewport_w: 500.0,
+            lyrics_content_h: 0.0,
+            audio,
+            audio_rx,
+            smtc: None,
+            smtc_rx: None,
+            tray,
+            hotkeys,
+            discord,
+            bridge,
+            bridge_rx,
+            last_smtc_timeline: Instant::now(),
+            self_test: crate::self_test::SelfTestConfig::from_env_and_args()
+                .map(crate::self_test::SelfTestRunner::new),
+        };
+
+        let mut tasks = vec![
+            open_main.map(Message::WindowOpened),
+            window::raw_id::<Message>(main_id)
+                .map(move |raw| Message::MainWindowHwnd(main_id, raw as isize)),
+            Self::fetch_home_task(client.clone(), None),
+        ];
+
+        if client.is_authenticated() {
+            tasks.push(Self::fetch_account_task(client.clone()));
+            tasks.push(Self::fetch_library_playlists_task(client.clone()));
+            tasks.push(Self::fetch_liked_songs_task(client));
+        }
+
+        if app.self_test.is_none() {
+            tasks.push(Self::check_updates_task());
+        }
+
+        (app, Task::batch(tasks))
+    }
+
+    pub fn title(&self, id: window::Id) -> String {
+        if Some(id) == self.mini_window_id {
+            if let Some(t) = &self.queue.current {
+                return format!("{} — {} | RustyYTMusic Mini", t.title, t.artist_display());
+            }
+            return "RustyYTMusic Mini".into();
+        }
+        if let Some(t) = &self.queue.current {
+            format!("{} — {} | Rusty YouTube Music", t.title, t.artist_display())
+        } else {
+            "Rusty YouTube Music".into()
+        }
+    }
+
+    pub fn theme(&self, _id: window::Id) -> Theme {
+        Theme::Dark
+    }
+
+    pub fn palette(&self) -> Palette {
+        let ambient = if self.settings.ambient_color_crossfade && self.settings.animations_enabled {
+            self.anim.ambient_color
+        } else {
+            self.queue
+                .current
+                .as_ref()
+                .and_then(|t| t.thumbnail_url.as_ref())
+                .and_then(|u| self.art_colors.get(u))
+                .copied()
+                .unwrap_or(self.anim.ambient_target)
+        };
+        Palette::resolve(
+            self.settings.theme_preset,
+            self.settings.accent_mode,
+            ambient,
+            self.settings.ambient_glow_intensity,
+            self.settings.card_corner_radius,
+            self.settings.art_corner_radius,
+        )
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.nav_back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.nav_forward.is_empty()
+    }
+
+    pub fn set_audio_muted_silent(&self, muted: bool) {
+        self.audio.send(AudioCommand::SetMuted(muted));
+    }
+
+    pub fn is_track_offline(&self, video_id: &str) -> bool {
+        self.offline_tracks.iter().any(|t| t.video_id == video_id)
+    }
+
+    #[allow(dead_code)]
+    pub fn sleep_timer_active(&self) -> bool {
+        self.sleep_deadline.is_some() || self.sleep_end_of_track
+    }
+
+    pub fn sleep_timer_remaining_label(&self) -> Option<String> {
+        if self.sleep_end_of_track {
+            return Some("End of track".into());
+        }
+        let dl = self.sleep_deadline?;
+        let now = Instant::now();
+        if dl <= now {
+            return Some("0:00".into());
+        }
+        let secs = dl.duration_since(now).as_secs();
+        Some(format!("{}:{:02}", secs / 60, secs % 60))
+    }
+
+    pub fn current_two_lyric_lines(&self) -> (String, String) {
+        let Some(lyrics) = &self.current_lyrics else {
+            return (
+                if self.lyrics_loading {
+                    "Loading lyrics...".into()
+                } else {
+                    String::new()
+                },
+                String::new(),
+            );
+        };
+        if !lyrics.is_synced {
+            let l1 = lyrics.lines.first().map(|l| l.text.clone()).unwrap_or_default();
+            let l2 = lyrics.lines.get(1).map(|l| l.text.clone()).unwrap_or_default();
+            return (l1, l2);
+        }
+        let pos = self.position_ms as i64 + self.lyrics_offset_ms;
+        if let Some(idx) = lyrics.active_line_index(pos) {
+            let l1 = lyrics.lines.get(idx).map(|l| l.text.clone()).unwrap_or_default();
+            let l2 = lyrics
+                .lines
+                .get(idx + 1)
+                .map(|l| l.text.clone())
+                .unwrap_or_default();
+            (l1, l2)
+        } else {
+            let l1 = lyrics.lines.first().map(|l| l.text.clone()).unwrap_or_default();
+            (String::from("♪"), l1)
+        }
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let needs_60fps = self.settings.animations_enabled
+            && (self.anim.is_transitioning()
+                || (self.now_playing_open
+                    && self.playback_state == PlaybackState::Playing
+                    && (self.settings.album_art_breathing || self.settings.visualizer_bars_enabled)));
+        let mut subs = vec![
+            iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
+            window::close_events().map(Message::WindowClosed),
+        ];
+        if needs_60fps {
+            subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Message::AnimTick));
+        }
+        Subscription::batch(subs)
+    }
+
+    pub fn update(&mut self, msg: Message) -> Task<Message> {
+        match msg {
+            Message::Tick => self.handle_tick(),
+            Message::SelfTestScreenshot(name, shot) => {
+                crate::self_test::handle_screenshot(self, name, shot)
+            }
+            Message::AnimTick => {
+                let now = Instant::now();
+                let dt = now.duration_since(self.last_anim_instant).as_secs_f32();
+                self.last_anim_instant = now;
+                let was_lyrics_scrolling = self.anim.lyrics_scroll_active;
+                self.anim.step(
+                    dt,
+                    self.settings.animation_speed,
+                    self.settings.animations_enabled,
+                    self.settings.ambient_color_crossfade,
+                    self.playback_state == PlaybackState::Playing,
+                );
+                if self.anim.now_playing_target == 0.0 && self.anim.now_playing_open_t <= 0.004 {
+                    self.now_playing_open = false;
+                }
+                if was_lyrics_scrolling || self.anim.lyrics_scroll_active {
+                    let np_lyrics = self.now_playing_open && self.np_tab == NowPlayingTab::Lyrics;
+                    let full_lyrics = !self.now_playing_open && self.route == Route::LyricsFull;
+                    if np_lyrics || full_lyrics {
+                        let id = if np_lyrics {
+                            np_lyrics_scroll_id()
+                        } else {
+                            full_lyrics_scroll_id()
+                        };
+                        return operation::scroll_to(
+                            id,
+                            scrollable::AbsoluteOffset {
+                                x: None,
+                                y: Some(self.anim.lyrics_scroll_y),
+                            },
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Message::WindowOpened(_) => Task::none(),
+            Message::MainWindowHwnd(_id, hwnd) => {
+                self.main_hwnd = hwnd;
+                apply_win11_window_style(hwnd);
+                if self.smtc.is_none() && hwnd != 0 {
+                    match SmtcController::attach(hwnd) {
+                        Ok((ctrl, rx)) => {
+                            ctrl.set_shuffle_repeat(self.queue.shuffle, self.queue.repeat);
+                            self.smtc = Some(ctrl);
+                            self.smtc_rx = Some(rx);
+                        }
+                        Err(e) => warn!("SMTC attach failed: {e}"),
+                    }
+                }
+                Task::none()
+            }
+            Message::MiniWindowHwnd(_id, hwnd) => {
+                apply_win11_window_style(hwnd);
+                Task::none()
+            }
+            Message::DragWindow(id) => window::drag(id),
+            Message::MinimizeWindow(id) => window::minimize(id, true),
+            Message::ToggleMaximize(id) => window::toggle_maximize(id),
+            Message::CloseWindow(id) => {
+                if Some(id) == self.main_window_id && self.settings.minimize_to_tray && self.tray.is_some() {
+                    self.main_hidden = true;
+                    window::set_mode(id, window::Mode::Hidden)
+                } else if Some(id) == self.mini_window_id {
+                    self.mini_window_id = None;
+                    window::close(id)
+                } else {
+                    iced::exit()
+                }
+            }
+            Message::WindowClosed(id) => {
+                if Some(id) == self.mini_window_id {
+                    self.mini_window_id = None;
+                    Task::none()
+                } else if Some(id) == self.main_window_id {
+                    iced::exit()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleMiniPlayer => {
+                if let Some(id) = self.mini_window_id.take() {
+                    window::close(id)
+                } else {
+                    let (mini_id, open_task) = window::open(window::Settings {
+                        size: Size::new(380.0, 152.0),
+                        resizable: false,
+                        decorations: false,
+                        level: window::Level::AlwaysOnTop,
+                        position: window::Position::Centered,
+                        ..Default::default()
+                    });
+                    self.mini_window_id = Some(mini_id);
+                    Task::batch([
+                        open_task.map(Message::WindowOpened),
+                        window::raw_id::<Message>(mini_id)
+                            .map(move |raw| Message::MiniWindowHwnd(mini_id, raw as isize)),
+                    ])
+                }
+            }
+            Message::CloseMiniPlayer => {
+                if let Some(id) = self.mini_window_id.take() {
+                    window::close(id)
+                } else {
+                    Task::none()
+                }
+            }
+
+            // ---- Navigation ----
+            Message::Navigate(target) => {
+                self.now_playing_open = false;
+                self.anim.now_playing_target = 0.0;
+                if self.route != target {
+                    self.nav_back.push(self.route.clone());
+                    self.nav_forward.clear();
+                    self.route = target.clone();
+                }
+                self.context_menu = None;
+                match target {
+                    Route::Explore if self.explore_feed.sections.is_empty() => {
+                        self.explore_loading = true;
+                        Self::fetch_explore_task(self.client.clone())
+                    }
+                    Route::Library => {
+                        self.play_history = self.db.recent_history(80);
+                        self.offline_tracks = self.db.list_offline_tracks();
+                        self.local_playlists = self.db.list_local_playlists();
+                        let mut urls: Vec<String> = self
+                            .play_history
+                            .iter()
+                            .chain(self.offline_tracks.iter())
+                            .filter_map(|t| t.thumbnail_url.clone())
+                            .collect();
+                        urls.extend(
+                            self.local_playlists
+                                .iter()
+                                .chain(self.remote_playlists.iter())
+                                .filter_map(|p| p.thumbnail_url.clone()),
+                        );
+                        let art_task = self.enqueue_artwork_downloads(urls);
+                        if self.client.is_authenticated() && self.remote_playlists.is_empty() {
+                            Task::batch([art_task, Self::fetch_library_playlists_task(self.client.clone())])
+                        } else {
+                            art_task
+                        }
+                    }
+                    Route::LyricsFull => {
+                        self.last_scrolled_lyric_key = None;
+                        self.lyrics_content_h = 0.0;
+                        self.maybe_auto_scroll_lyrics()
+                    }
+                    _ => Task::none(),
+                }
+            }
+            Message::NavBack => {
+                if let Some(prev) = self.nav_back.pop() {
+                    self.nav_forward.push(self.route.clone());
+                    self.route = prev;
+                }
+                Task::none()
+            }
+            Message::NavForward => {
+                if let Some(next) = self.nav_forward.pop() {
+                    self.nav_back.push(self.route.clone());
+                    self.route = next;
+                }
+                Task::none()
+            }
+            Message::ToggleSidebar => {
+                self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleNowPlaying => {
+                self.last_anim_instant = Instant::now();
+                if self.now_playing_open && self.anim.now_playing_target > 0.5 {
+                    self.anim.now_playing_target = 0.0;
+                    if !self.settings.animations_enabled {
+                        self.anim.now_playing_open_t = 0.0;
+                        self.now_playing_open = false;
+                    }
+                } else {
+                    self.now_playing_open = true;
+                    self.anim.now_playing_target = 1.0;
+                    if !self.settings.animations_enabled {
+                        self.anim.now_playing_open_t = 1.0;
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenNowPlayingTab(tab) => {
+                self.last_anim_instant = Instant::now();
+                let target_pos = match tab {
+                    NowPlayingTab::UpNext => 0.0,
+                    NowPlayingTab::Lyrics => 1.0,
+                    NowPlayingTab::Related => 2.0,
+                };
+                if self.now_playing_open && self.np_tab == tab {
+                    self.anim.now_playing_target = 0.0;
+                    if !self.settings.animations_enabled {
+                        self.now_playing_open = false;
+                        self.anim.now_playing_open_t = 0.0;
+                    }
+                } else {
+                    self.now_playing_open = true;
+                    self.anim.now_playing_target = 1.0;
+                    self.np_tab = tab;
+                    self.anim.np_tab_target = target_pos;
+                    if !self.settings.animations_enabled {
+                        self.anim.now_playing_open_t = 1.0;
+                        self.anim.np_tab_pos = target_pos;
+                    }
+                    if tab == NowPlayingTab::Lyrics {
+                        self.last_scrolled_lyric_key = None;
+                        self.lyrics_content_h = 0.0;
+                        return self.maybe_auto_scroll_lyrics();
+                    }
+                }
+                Task::none()
+            }
+            Message::CloseNowPlaying => {
+                self.last_anim_instant = Instant::now();
+                self.anim.now_playing_target = 0.0;
+                if !self.settings.animations_enabled {
+                    self.anim.now_playing_open_t = 0.0;
+                    self.now_playing_open = false;
+                }
+                Task::none()
+            }
+            Message::SelectQueueFilter(chip) => {
+                self.queue_filter = chip;
+                Task::none()
+            }
+            Message::SelectSettingsCategory(cat) => {
+                self.settings_cat = cat;
+                self.settings_filter.clear();
+                Task::none()
+            }
+            Message::SettingsFilterChanged(s) => {
+                self.settings_filter = s;
+                Task::none()
+            }
+            Message::SaveQueueAsLocalPlaylist => {
+                let name = self
+                    .queue
+                    .context_label
+                    .clone()
+                    .unwrap_or_else(|| "Saved Queue".to_string());
+                if let Ok(pid) = self.db.create_local_playlist(&name, Some("Saved from queue")) {
+                    if let Some(cur) = &self.queue.current {
+                        let _ = self.db.add_track_to_local_playlist(&pid, cur);
+                    }
+                    for t in self.queue.priority_queue.iter().chain(self.queue.context_queue.iter()) {
+                        let _ = self.db.add_track_to_local_playlist(&pid, t);
+                    }
+                    self.local_playlists = self.db.list_local_playlists();
+                    self.show_toast(format!("Saved queue as '{name}'"));
+                }
+                Task::none()
+            }
+            Message::SelectSearchTab(t) => {
+                self.search_tab = t;
+                Task::none()
+            }
+            Message::SelectLibraryTab(t) => {
+                self.library_tab = t;
+                if self.route != Route::Library {
+                    self.nav_back.push(self.route.clone());
+                    self.route = Route::Library;
+                }
+                if t == LibraryTab::LikedSongs && self.liked_songs.is_empty() && self.client.is_authenticated() {
+                    return Self::fetch_liked_songs_task(self.client.clone());
+                }
+                let urls: Vec<String> = match t {
+                    LibraryTab::History => self
+                        .play_history
+                        .iter()
+                        .filter_map(|tr| tr.thumbnail_url.clone())
+                        .collect(),
+                    LibraryTab::Offline => self
+                        .offline_tracks
+                        .iter()
+                        .filter_map(|tr| tr.thumbnail_url.clone())
+                        .collect(),
+                    LibraryTab::Playlists | LibraryTab::LocalPlaylists => self
+                        .remote_playlists
+                        .iter()
+                        .chain(self.local_playlists.iter())
+                        .filter_map(|p| p.thumbnail_url.clone())
+                        .collect(),
+                    LibraryTab::LikedSongs => self
+                        .liked_songs
+                        .iter()
+                        .filter_map(|tr| tr.thumbnail_url.clone())
+                        .collect(),
+                };
+                self.enqueue_artwork_downloads(urls)
+            }
+
+            // ---- Search & Home ----
+            Message::SearchInputChanged(q) => {
+                self.search_query = q.clone();
+                if q.trim().len() >= 2 {
+                    let client = self.client.clone();
+                    Task::perform(
+                        async move { client.get_search_suggestions(&q).await.unwrap_or_default() },
+                        Message::SearchSuggestionsLoaded,
+                    )
+                } else {
+                    self.search_suggestions.clear();
+                    Task::none()
+                }
+            }
+            Message::SearchSuggestionsLoaded(s) => {
+                self.search_suggestions = s;
+                Task::none()
+            }
+            Message::SearchSuggestionClicked(s) => {
+                self.search_query = s;
+                self.search_suggestions.clear();
+                self.run_search()
+            }
+            Message::SearchSubmit => {
+                self.search_suggestions.clear();
+                self.run_search()
+            }
+            Message::SearchLoaded(res) => {
+                self.search_loading = false;
+                match res {
+                    Ok(sr) => {
+                        let urls = collect_search_thumbs(&sr);
+                        self.search_results = Some(sr);
+                        self.enqueue_artwork_downloads(urls)
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("Search failed: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::HomeLoaded(res) => {
+                self.home_loading = false;
+                match res {
+                    Ok(feed) => {
+                        let urls = collect_feed_thumbs(&feed);
+                        self.home_feed = feed;
+                        self.enqueue_artwork_downloads(urls)
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("Home feed error: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::ExploreLoaded(res) => {
+                self.explore_loading = false;
+                match res {
+                    Ok(feed) => {
+                        let urls = collect_feed_thumbs(&feed);
+                        self.explore_feed = feed;
+                        self.enqueue_artwork_downloads(urls)
+                    }
+                    Err(e) => {
+                        self.show_toast(format!("Explore error: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::MoodChipSelected(params) => {
+                self.selected_mood_params = params.clone();
+                self.home_loading = true;
+                Self::fetch_home_task(self.client.clone(), params)
+            }
+
+            // ---- Detail Pages ----
+            Message::OpenPlaylist(id) => {
+                self.context_menu = None;
+                self.playlist_filter.clear();
+                self.playlist_sort = PlaylistSort::Default;
+                if self.route != Route::Playlist(id.clone()) {
+                    self.nav_back.push(self.route.clone());
+                    self.nav_forward.clear();
+                    self.route = Route::Playlist(id.clone());
+                }
+                if id.starts_with("local_") {
+                    self.active_playlist = self.db.get_local_playlist(&id);
+                    if let Some(pl) = &self.active_playlist {
+                        let urls = collect_playlist_thumbs(pl);
+                        return self.enqueue_artwork_downloads(urls);
+                    }
+                    Task::none()
+                } else {
+                    self.active_playlist = None;
+                    let client = self.client.clone();
+                    Task::perform(
+                        async move {
+                            client
+                                .get_playlist_or_album(&id)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::PlaylistLoaded,
+                    )
+                }
+            }
+            Message::OpenArtist(id) => {
+                self.context_menu = None;
+                if self.route != Route::Artist(id.clone()) {
+                    self.nav_back.push(self.route.clone());
+                    self.nav_forward.clear();
+                    self.route = Route::Artist(id.clone());
+                }
+                self.active_artist = None;
+                let client = self.client.clone();
+                Task::perform(
+                    async move { client.get_artist(&id).await.map_err(|e| e.to_string()) },
+                    Message::ArtistLoaded,
+                )
+            }
+            Message::OpenCard(card) => match card.kind {
+                MediaCardKind::Artist => self.update(Message::OpenArtist(card.id)),
+                MediaCardKind::Album | MediaCardKind::Playlist => {
+                    self.update(Message::OpenPlaylist(card.id))
+                }
+                MediaCardKind::Song | MediaCardKind::Video => {
+                    let clean_artist = card
+                        .subtitle
+                        .split(" • ")
+                        .filter(|part| {
+                            let p = part.trim().to_lowercase();
+                            !p.is_empty()
+                                && p != "song"
+                                && p != "video"
+                                && !p.ends_with("views")
+                                && !p.ends_with("plays")
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let artist_name = if clean_artist.is_empty() {
+                        card.subtitle
+                    } else {
+                        clean_artist
+                    };
+                    let track = Track {
+                        video_id: card.id,
+                        counterpart_video_id: None,
+                        title: card.title,
+                        artists: vec![rytm_core::ArtistRef {
+                            name: artist_name,
+                            browse_id: None,
+                        }],
+                        album: None,
+                        duration_ms: 0,
+                        thumbnail_url: card.thumbnail_url,
+                        is_explicit: false,
+                        like_status: LikeStatus::Indifferent,
+                        loudness_db: None,
+                        video_type: if card.kind == MediaCardKind::Video {
+                            MusicVideoType::OmvVideo
+                        } else {
+                            MusicVideoType::AtvSong
+                        },
+                        playlist_set_video_id: None,
+                        offline_path: None,
+                    };
+                    self.update(Message::PlayTrack {
+                        track,
+                        context_label: None,
+                    })
+                }
+            },
+            Message::PlaylistLoaded(res) => match res {
+                Ok(pl) => {
+                    let urls = collect_playlist_thumbs(&pl);
+                    self.active_playlist = Some(pl);
+                    self.enqueue_artwork_downloads(urls)
+                }
+                Err(e) => {
+                    self.show_toast(format!("Failed to load playlist: {e}"));
+                    Task::none()
+                }
+            },
+            Message::ArtistLoaded(res) => match res {
+                Ok(art) => {
+                    let mut urls = Vec::new();
+                    if let Some(u) = &art.thumbnail_url {
+                        urls.push(u.clone());
+                    }
+                    for t in &art.top_songs {
+                        if let Some(u) = &t.thumbnail_url {
+                            urls.push(u.clone());
+                        }
+                    }
+                    for c in art
+                        .albums
+                        .iter()
+                        .chain(art.singles.iter())
+                        .chain(art.related_artists.iter())
+                    {
+                        if let Some(u) = &c.thumbnail_url {
+                            urls.push(u.clone());
+                        }
+                    }
+                    self.active_artist = Some(art);
+                    self.enqueue_artwork_downloads(urls)
+                }
+                Err(e) => {
+                    self.show_toast(format!("Failed to load artist: {e}"));
+                    Task::none()
+                }
+            },
+            Message::LibraryPlaylistsLoaded(res) => {
+                if let Ok(list) = res {
+                    let urls: Vec<String> = list
+                        .iter()
+                        .filter_map(|p| p.thumbnail_url.clone())
+                        .collect();
+                    self.remote_playlists = list;
+                    return self.enqueue_artwork_downloads(urls);
+                }
+                Task::none()
+            }
+            Message::LikedSongsLoaded(res) => {
+                if let Ok(pl) = res {
+                    let urls = collect_playlist_thumbs(&pl);
+                    self.liked_songs = pl.tracks;
+                    return self.enqueue_artwork_downloads(urls);
+                }
+                Task::none()
+            }
+            Message::PlaylistFilterChanged(s) => {
+                self.playlist_filter = s;
+                Task::none()
+            }
+            Message::PlaylistSortChanged(s) => {
+                self.playlist_sort = s;
+                Task::none()
+            }
+            Message::LibraryFilterChanged(s) => {
+                self.library_filter = s;
+                Task::none()
+            }
+
+            // ---- Playback & Queue ----
+            Message::PlayTrack {
+                track,
+                context_label,
+            } => {
+                self.context_menu = None;
+                self.queue.play_track(track, context_label);
+                self.start_current_track(0)
+            }
+            Message::PlayContext {
+                tracks,
+                start_index,
+                label,
+            } => {
+                self.context_menu = None;
+                self.queue.play_context(tracks, start_index, label);
+                self.start_current_track(0)
+            }
+            Message::PlayNext(track) => {
+                self.context_menu = None;
+                self.show_toast(format!("Playing next: {}", track.title));
+                self.queue.play_next(track);
+                self.preloaded_video_id = None;
+                Task::none()
+            }
+            Message::AddToQueue(track) => {
+                self.context_menu = None;
+                self.show_toast(format!("Added to Queue: {}", track.title));
+                self.queue.add_to_queue(track);
+                self.preloaded_video_id = None;
+                Task::none()
+            }
+            Message::StartRadio(track) => {
+                self.context_menu = None;
+                self.queue.play_track(
+                    track.clone(),
+                    Some(format!("Radio • {}", track.title)),
+                );
+                self.queue.context_queue.clear();
+                self.start_current_track(0)
+            }
+            Message::TogglePlayPause => {
+                match self.playback_state {
+                    PlaybackState::Playing => self.audio.send(AudioCommand::Pause),
+                    PlaybackState::Paused => self.audio.send(AudioCommand::Resume),
+                    PlaybackState::Stopped if self.queue.current.is_some() => {
+                        return self.start_current_track(0);
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::NextTrack => {
+                if self.queue.next_track(true).is_some() {
+                    self.start_current_track(0)
+                } else {
+                    self.audio.send(AudioCommand::Stop);
+                    Task::none()
+                }
+            }
+            Message::PrevTrack => match self.queue.prev_track(self.position_ms) {
+                PrevAction::RestartCurrent => {
+                    self.position_ms = 0;
+                    self.audio.send(AudioCommand::Seek(0));
+                    Task::none()
+                }
+                PrevAction::SwitchedTrack => self.start_current_track(0),
+                PrevAction::Empty => Task::none(),
+            },
+            Message::SeekRatio(r) => {
+                let target = (r.clamp(0.0, 1.0) * self.duration_ms as f32) as u64;
+                self.position_ms = target;
+                self.audio.send(AudioCommand::Seek(target));
+                self.sync_external_states(true);
+                self.last_scrolled_lyric_key = None;
+                self.maybe_auto_scroll_lyrics()
+            }
+            Message::SeekMs(ms) => {
+                let target = ms.min(self.duration_ms.max(ms));
+                self.position_ms = target;
+                self.audio.send(AudioCommand::Seek(target));
+                self.sync_external_states(true);
+                self.last_scrolled_lyric_key = None;
+                self.maybe_auto_scroll_lyrics()
+            }
+            Message::SetVolume(v) => {
+                self.settings.volume = v.clamp(0.0, 1.0);
+                if self.settings.volume > 0.01 {
+                    self.settings.muted = false;
+                    self.audio.send(AudioCommand::SetMuted(false));
+                }
+                self.audio.send(AudioCommand::SetVolume(self.settings.volume));
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleMute => {
+                self.settings.muted = !self.settings.muted;
+                self.audio.send(AudioCommand::SetMuted(self.settings.muted));
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShuffle => {
+                self.queue.toggle_shuffle();
+                self.preloaded_video_id = None;
+                self.sync_external_states(false);
+                Task::none()
+            }
+            Message::CycleRepeat => {
+                self.queue.cycle_repeat();
+                self.preloaded_video_id = None;
+                self.sync_external_states(false);
+                Task::none()
+            }
+            Message::JumpToPriority(idx) => {
+                if self.queue.jump_to_priority(idx).is_some() {
+                    self.start_current_track(0)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::JumpToContext(idx) => {
+                if self.queue.jump_to_context(idx).is_some() {
+                    self.start_current_track(0)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::MovePriorityUp(idx) => {
+                if idx > 0 {
+                    self.queue.move_priority(idx, idx - 1);
+                    self.preloaded_video_id = None;
+                }
+                Task::none()
+            }
+            Message::MovePriorityDown(idx) => {
+                if idx + 1 < self.queue.priority_queue.len() {
+                    self.queue.move_priority(idx, idx + 1);
+                    self.preloaded_video_id = None;
+                }
+                Task::none()
+            }
+            Message::RemovePriority(idx) => {
+                self.queue.remove_priority(idx);
+                self.preloaded_video_id = None;
+                Task::none()
+            }
+            Message::RemoveContext(idx) => {
+                self.queue.remove_context(idx);
+                self.preloaded_video_id = None;
+                Task::none()
+            }
+            Message::ClearPriorityQueue => {
+                self.queue.clear_priority();
+                self.preloaded_video_id = None;
+                Task::none()
+            }
+            Message::SwitchSongVideoVariant => {
+                if let Some(cur) = self.queue.current.as_mut() {
+                    if let Some(alt_id) = cur.counterpart_video_id.take() {
+                        let old_id = std::mem::replace(&mut cur.video_id, alt_id);
+                        cur.counterpart_video_id = Some(old_id);
+                        let switched_to_video = cur.video_type != MusicVideoType::OmvVideo;
+                        cur.video_type = if switched_to_video {
+                            MusicVideoType::OmvVideo
+                        } else {
+                            MusicVideoType::AtvSong
+                        };
+                        let resume_ms = self.position_ms;
+                        self.show_toast(if switched_to_video {
+                            "Switched to Music Video audio variant".into()
+                        } else {
+                            "Switched to Studio Song audio variant".into()
+                        });
+                        return self.start_current_track(resume_ms);
+                    } else {
+                        self.show_toast("No separate Video/Song variant available for this track".into());
+                    }
+                }
+                Task::none()
+            }
+
+            // ---- Async Stream / Radio / Lyrics / Artwork ----
+            Message::StreamResolved {
+                video_id,
+                start_ms,
+                preload,
+                result,
+            } => {
+                match result {
+                    Ok(ready) => {
+                        let spec = match ready {
+                            ResolvedAudioReady::Local {
+                                path,
+                                loudness_db,
+                                duration_ms,
+                            } => AudioSourceSpec::LocalFile {
+                                video_id: video_id.clone(),
+                                path,
+                                loudness_db,
+                                duration_hint_ms: duration_ms,
+                            },
+                            ResolvedAudioReady::Remote {
+                                url,
+                                content_length,
+                                user_agent,
+                                loudness_db,
+                                duration_ms,
+                            } => {
+                                let temp_path = self.paths.audio_cache_dir.join(format!(
+                                    "{video_id}_{}.part",
+                                    std::process::id()
+                                ));
+                                let final_cache_path = Some(
+                                    self.paths.audio_cache_dir.join(format!("{video_id}.m4a")),
+                                );
+                                AudioSourceSpec::HttpStream {
+                                    video_id: video_id.clone(),
+                                    url,
+                                    content_length,
+                                    user_agent,
+                                    temp_path,
+                                    final_cache_path,
+                                    loudness_db,
+                                    duration_hint_ms: duration_ms,
+                                }
+                            }
+                        };
+
+                        if preload {
+                            self.audio.send(AudioCommand::PreloadNext { spec });
+                        } else if self
+                            .queue
+                            .current
+                            .as_ref()
+                            .map(|t| t.video_id.as_str())
+                            == Some(video_id.as_str())
+                        {
+                            self.audio.send(AudioCommand::Play { spec, start_ms });
+                        }
+                    }
+                    Err(e) => {
+                        if !preload {
+                            self.playback_state = PlaybackState::Stopped;
+                            self.show_toast(format!("Could not play track: {e}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::RadioLoaded {
+                for_video_id,
+                tracks,
+                counterpart_video_id,
+                related_browse_id,
+            } => {
+                if self.radio_fetching_for.as_deref() == Some(for_video_id.as_str()) {
+                    self.radio_fetching_for = None;
+                }
+                if let Some(cur) = self.queue.current.as_mut() {
+                    if cur.video_id == for_video_id && cur.counterpart_video_id.is_none() {
+                        cur.counterpart_video_id = counterpart_video_id;
+                    }
+                }
+                let urls: Vec<String> = tracks
+                    .iter()
+                    .filter_map(|t| t.thumbnail_url.clone())
+                    .collect();
+                        if self.queue.needs_radio_refill() || self.queue.context_queue.is_empty() {
+                    self.queue.append_radio_tracks(tracks);
+                }
+                let mut follow_tasks = vec![self.enqueue_artwork_downloads(urls)];
+                if let Some(rel_id) = related_browse_id {
+                    self.related_loading = true;
+                    let client = self.client.clone();
+                    let vid = for_video_id.clone();
+                    follow_tasks.push(Task::perform(
+                        async move {
+                            let rel = client.get_related_tracks(&rel_id).await.unwrap_or_default();
+                            Message::RelatedLoaded {
+                                for_video_id: vid,
+                                tracks: rel,
+                            }
+                        },
+                        |m| m,
+                    ));
+                } else {
+                    self.related_loading = false;
+                }
+                Task::batch(follow_tasks)
+            }
+            Message::RelatedLoaded {
+                for_video_id,
+                tracks,
+            } => {
+                if self
+                    .queue
+                    .current
+                    .as_ref()
+                    .map(|t| t.video_id.as_str())
+                    == Some(for_video_id.as_str())
+                {
+                    self.related_loading = false;
+                    let urls: Vec<String> = tracks
+                        .iter()
+                        .filter_map(|t| t.thumbnail_url.clone())
+                        .collect();
+                    self.related_tracks = tracks;
+                    return self.enqueue_artwork_downloads(urls);
+                }
+                Task::none()
+            }
+            Message::LyricsLoaded { video_id, result } => {
+                if self
+                    .queue
+                    .current
+                    .as_ref()
+                    .map(|t| t.video_id.as_str())
+                    == Some(video_id.as_str())
+                {
+                    self.lyrics_loading = false;
+                    if let Ok(Some(data)) = result {
+                        let _ = self.db.save_cached_lyrics(&video_id, &data);
+                        self.current_lyrics = Some(data);
+                        self.last_scrolled_lyric_key = None;
+                        self.sync_external_states(false);
+                        return self.maybe_auto_scroll_lyrics();
+                    }
+                }
+                Task::none()
+            }
+            Message::AdjustLyricsOffset(delta_ms) => {
+                self.lyrics_offset_ms = (self.lyrics_offset_ms + delta_ms).clamp(-10_000, 10_000);
+                if let Some(cur) = &self.queue.current {
+                    let _ = self
+                        .db
+                        .set_lyrics_offset(&cur.video_id, self.lyrics_offset_ms);
+                }
+                self.last_scrolled_lyric_key = None;
+                self.maybe_auto_scroll_lyrics()
+            }
+            Message::ResetLyricsOffset => {
+                self.lyrics_offset_ms = 0;
+                if let Some(cur) = &self.queue.current {
+                    let _ = self.db.set_lyrics_offset(&cur.video_id, 0);
+                }
+                self.last_scrolled_lyric_key = None;
+                self.maybe_auto_scroll_lyrics()
+            }
+            Message::LyricsViewportChanged {
+                height,
+                width,
+                content_height,
+                scroll_y,
+            } => {
+                let size_changed = (self.lyrics_viewport_h - height).abs() > 2.0
+                    || (self.lyrics_viewport_w - width).abs() > 2.0
+                    || (content_height > 0.0 && (self.lyrics_content_h - content_height).abs() > 4.0);
+                if height > 60.0 {
+                    self.lyrics_viewport_h = height;
+                }
+                if width > 60.0 {
+                    self.lyrics_viewport_w = width;
+                }
+                if content_height > 0.0 {
+                    self.lyrics_content_h = content_height;
+                }
+                if !self.anim.lyrics_scroll_active {
+                    self.anim.lyrics_scroll_y = scroll_y;
+                }
+                if size_changed {
+                    self.last_scrolled_lyric_key = None;
+                    return self.maybe_auto_scroll_lyrics();
+                }
+                Task::none()
+            }
+            Message::ArtworkLoaded { url, bytes } => {
+                self.art_inflight.remove(&url);
+                if !bytes.is_empty() {
+                    if let Some(col) = extract_dominant_color(&bytes) {
+                        self.art_colors.insert(url.clone(), col);
+                        if self
+                            .queue
+                            .current
+                            .as_ref()
+                            .and_then(|t| t.thumbnail_url.as_deref())
+                            == Some(url.as_str())
+                        {
+                            self.anim.ambient_target = col;
+                            self.last_anim_instant = Instant::now();
+                            if !self.settings.ambient_color_crossfade || !self.settings.animations_enabled {
+                                self.anim.ambient_color = col;
+                            }
+                        }
+                    }
+                    if let Some((w, h, rgba)) = theme::generate_blurred_backdrop(&bytes) {
+                        self.art_blurred
+                            .insert(url.clone(), image::Handle::from_rgba(w, h, rgba));
+                    }
+                    let handle = image::Handle::from_bytes(bytes.clone());
+                    self.art_cache.insert(url.clone(), handle);
+                    self.art_bytes.insert(url.clone(), bytes);
+
+                    if self
+                        .queue
+                        .current
+                        .as_ref()
+                        .and_then(|t| t.thumbnail_url.as_deref())
+                        == Some(url.as_str())
+                    {
+                        self.push_smtc_metadata();
+                    }
+                }
+                Task::none()
+            }
+
+            // ---- Likes, Pins, Local Playlists & Offline Downloads ----
+            Message::ToggleLike(track) => {
+                self.context_menu = None;
+                let new_status = if track.like_status == LikeStatus::Liked {
+                    LikeStatus::Indifferent
+                } else {
+                    LikeStatus::Liked
+                };
+                if let Some(cur) = self.queue.current.as_mut() {
+                    if cur.video_id == track.video_id {
+                        cur.like_status = new_status;
+                    }
+                }
+                if let Some(pl) = self.active_playlist.as_mut() {
+                    for t in &mut pl.tracks {
+                        if t.video_id == track.video_id {
+                            t.like_status = new_status;
+                        }
+                    }
+                }
+                self.sync_external_states(false);
+
+                if self.client.is_authenticated() {
+                    let client = self.client.clone();
+                    let vid = track.video_id.clone();
+                    Task::perform(
+                        async move {
+                            let err = client.set_like_status(&vid, new_status).await.err().map(|e| e.to_string());
+                            Message::LikeSynced {
+                                video_id: vid,
+                                status: new_status,
+                                error: err,
+                            }
+                        },
+                        |m| m,
+                    )
+                } else {
+                    self.show_toast(if new_status == LikeStatus::Liked {
+                        "Liked locally (sign in to sync with YTMusic)".into()
+                    } else {
+                        "Removed like".into()
+                    });
+                    Task::none()
+                }
+            }
+            Message::LikeSynced { error, status, .. } => {
+                if let Some(e) = error {
+                    self.show_toast(format!("Like sync failed: {e}"));
+                } else if status == LikeStatus::Liked {
+                    self.show_toast("Added to Liked Songs".into());
+                }
+                Task::none()
+            }
+            Message::TogglePinPlaylist(summary) => {
+                self.context_menu = None;
+                let exists = self.pinned_playlists.iter().any(|p| p.id == summary.id);
+                if exists {
+                    let _ = self.db.unpin_playlist(&summary.id);
+                } else {
+                    let _ = self.db.pin_playlist(&summary);
+                }
+                self.pinned_playlists = self.db.list_pinned_playlists();
+                Task::none()
+            }
+            Message::DownloadOffline(track) => {
+                self.context_menu = None;
+                self.show_toast(format!("Downloading '{}' for offline...", track.title));
+                self.spawn_offline_download(track)
+            }
+            Message::DownloadPlaylistOffline => {
+                if let Some(pl) = &self.active_playlist {
+                    let tracks: Vec<Track> = pl
+                        .tracks
+                        .iter()
+                        .filter(|t| !self.is_track_offline(&t.video_id))
+                        .take(25)
+                        .cloned()
+                        .collect();
+                    if tracks.is_empty() {
+                        self.show_toast("All tracks in this playlist are already downloaded.".into());
+                        return Task::none();
+                    }
+                    self.show_toast(format!("Downloading {} tracks offline...", tracks.len()));
+                    let tasks: Vec<_> = tracks
+                        .into_iter()
+                        .map(|t| self.spawn_offline_download(t))
+                        .collect();
+                    Task::batch(tasks)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::OfflineDownloadFinished { video_id, result } => {
+                match result {
+                    Ok((path, size)) => {
+                        if let Some(track) = self.find_track_anywhere(&video_id) {
+                            let _ = self.db.record_offline_track(&track, &path, size);
+                            self.offline_tracks = self.db.list_offline_tracks();
+                            self.show_toast(format!("Saved '{}' offline!", track.title));
+                        }
+                    }
+                    Err(e) => self.show_toast(format!("Offline download failed: {e}")),
+                }
+                Task::none()
+            }
+            Message::RemoveOffline(video_id) => {
+                let _ = self.db.remove_offline_track(&video_id);
+                self.offline_tracks = self.db.list_offline_tracks();
+                self.show_toast("Removed offline track".into());
+                Task::none()
+            }
+            Message::CreateLocalPlaylistTitleChanged(s) => {
+                self.new_playlist_title = s;
+                Task::none()
+            }
+            Message::CreateLocalPlaylistSubmit => {
+                let title = self.new_playlist_title.trim().to_string();
+                if !title.is_empty() {
+                    let _ = self.db.create_local_playlist(&title, None);
+                    self.local_playlists = self.db.list_local_playlists();
+                    self.new_playlist_title.clear();
+                    self.popover = ActivePopover::None;
+                    self.show_toast(format!("Created local playlist '{title}'"));
+                }
+                Task::none()
+            }
+            Message::AddTrackToLocalPlaylist { playlist_id, track } => {
+                self.context_menu = None;
+                let _ = self.db.add_track_to_local_playlist(&playlist_id, &track);
+                self.local_playlists = self.db.list_local_playlists();
+                self.show_toast(format!("Added '{}' to playlist", track.title));
+                Task::none()
+            }
+
+            // ---- Context Menu & Popovers ----
+            Message::OpenContextMenu(target) => {
+                self.context_menu = Some(target);
+                Task::none()
+            }
+            Message::CloseContextMenu => {
+                self.context_menu = None;
+                Task::none()
+            }
+            Message::SetPopover(p) => {
+                self.context_menu = None;
+                self.popover = p;
+                Task::none()
+            }
+            Message::CopyTrackLink(vid) => {
+                self.context_menu = None;
+                let url = format!("https://music.youtube.com/watch?v={vid}");
+                self.show_toast(format!("Copied: {url}"));
+                iced::clipboard::write(url)
+            }
+
+            // ---- DSP, Sleep Timer & Settings ----
+            Message::ToggleEq(on) => {
+                self.settings.eq.enabled = on;
+                self.audio.send(AudioCommand::SetEq(self.settings.eq.clone()));
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetEqBand(idx, val) => {
+                if idx < 5 {
+                    self.settings.eq.bands_db[idx] = val;
+                    self.settings.eq.preset_name = "Custom".into();
+                    self.settings.eq.enabled = true;
+                    self.audio.send(AudioCommand::SetEq(self.settings.eq.clone()));
+                    let _ = self.db.save_settings(&self.settings);
+                }
+                Task::none()
+            }
+            Message::ApplyEqPreset(name) => {
+                if let Some((_, bands)) = EqSettings::presets().into_iter().find(|(n, _)| *n == name) {
+                    self.settings.eq.preset_name = name;
+                    self.settings.eq.bands_db = bands;
+                    self.settings.eq.enabled = self.settings.eq.preset_name != "Flat";
+                    self.audio.send(AudioCommand::SetEq(self.settings.eq.clone()));
+                    let _ = self.db.save_settings(&self.settings);
+                }
+                Task::none()
+            }
+            Message::SetPlaybackSpeed(sp) => {
+                self.settings.playback_speed = sp.clamp(0.5, 2.0);
+                self.audio.send(AudioCommand::SetSpeed(self.settings.playback_speed));
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetCrossfade(secs) => {
+                self.settings.crossfade_secs = secs.min(12);
+                self.audio.send(AudioCommand::SetCrossfade(self.settings.crossfade_secs));
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleNormalize(on) => {
+                self.settings.normalize_loudness = on;
+                self.audio.send(AudioCommand::SetNormalize(on));
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetSleepTimer(opt) => {
+                self.popover = ActivePopover::None;
+                match opt {
+                    None => {
+                        self.sleep_deadline = None;
+                        self.sleep_end_of_track = false;
+                        self.audio.send(AudioCommand::SetVolume(self.settings.volume));
+                        self.show_toast("Sleep Timer cancelled".into());
+                    }
+                    Some(0) => {
+                        self.sleep_deadline = None;
+                        self.sleep_end_of_track = true;
+                        self.show_toast("Sleep Timer: will pause at end of track".into());
+                    }
+                    Some(mins) => {
+                        self.sleep_end_of_track = false;
+                        self.sleep_deadline = Some(Instant::now() + Duration::from_secs(mins as u64 * 60));
+                        self.show_toast(format!("Sleep Timer set for {mins} min"));
+                    }
+                }
+                Task::none()
+            }
+            Message::SetAudioQuality(q) => {
+                self.settings.audio_quality = q;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleAutoplayRadio(on) => {
+                self.settings.autoplay_radio = on;
+                self.queue.autoplay_radio = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleYtDlpFallback(on) => {
+                self.settings.yt_dlp_fallback = on;
+                self.stream_resolver.set_allow_yt_dlp(on);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetThemePreset(preset) => {
+                self.settings.theme_preset = preset;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetAccentMode(m) => {
+                self.settings.accent_mode = m;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::CustomHexAccentChanged(hex) => {
+                self.settings.custom_accent_hex = hex;
+                Task::none()
+            }
+            Message::ApplyCustomHexAccent => {
+                if let Some(rgb) = parse_hex_color(&self.settings.custom_accent_hex) {
+                    self.settings.accent_mode = AccentMode::Custom(rgb);
+                    let _ = self.db.save_settings(&self.settings);
+                    self.show_toast(format!("Applied accent {}", self.settings.custom_accent_hex));
+                } else {
+                    self.show_toast("Invalid hex color (use #RRGGBB)".into());
+                }
+                Task::none()
+            }
+            Message::SetAmbientGlow(v) => {
+                self.settings.ambient_glow_intensity = v.clamp(0.0, 1.0);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetCardCornerRadius(v) => {
+                self.settings.card_corner_radius = v.clamp(0.0, 20.0);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetArtCornerRadius(v) => {
+                self.settings.art_corner_radius = v.clamp(0.0, 18.0);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetUiDensity(d) => {
+                self.settings.ui_density = d;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetLanguage(l) => {
+                self.settings.language = l;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleFullWidthTopProgress(on) => {
+                self.settings.full_width_top_progress = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowBtnEq(on) => {
+                self.settings.show_btn_eq = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowBtnSleep(on) => {
+                self.settings.show_btn_sleep = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowBtnLyrics(on) => {
+                self.settings.show_btn_lyrics = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowBtnQueue(on) => {
+                self.settings.show_btn_queue = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowBtnMini(on) => {
+                self.settings.show_btn_mini = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowTrackDurations(on) => {
+                self.settings.show_track_durations = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleShowExplicitBadges(on) => {
+                self.settings.show_explicit_badges = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleAnimationsEnabled(on) => {
+                self.settings.animations_enabled = on;
+                if !on {
+                    self.anim.snap_all();
+                }
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetAnimationSpeed(sp) => {
+                self.settings.animation_speed = sp.clamp(0.5, 2.0);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleAmbientCrossfade(on) => {
+                self.settings.ambient_color_crossfade = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleArtBreathing(on) => {
+                self.settings.album_art_breathing = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleVisualizerBars(on) => {
+                self.settings.visualizer_bars_enabled = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleGapless(on) => {
+                self.settings.gapless_enabled = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetTargetLufs(lufs) => {
+                self.settings.target_lufs = lufs.clamp(-18.0, -10.0);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleFadeOnPause(on) => {
+                self.settings.fade_on_pause = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetLyricsFontSize(sz) => {
+                self.settings.lyrics_font_size = sz.clamp(16, 40);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetLyricsAlign(a) => {
+                self.settings.lyrics_align = a;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetLyricsProviderPriority(p) => {
+                self.settings.lyrics_provider_priority = p;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetLyricsGlobalOffset(ms) => {
+                self.settings.lyrics_global_offset_ms = ms.clamp(-5000, 5000);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetLyricsPastDimOpacity(op) => {
+                self.settings.lyrics_past_dim_opacity = op.clamp(0.15, 0.75);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleLyricsShowTimestamps(on) => {
+                self.settings.lyrics_show_timestamps = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleStartWithWindows(on) => {
+                self.settings.start_with_windows = on;
+                set_start_with_windows(on);
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleStartMinimized(on) => {
+                self.settings.start_minimized_to_tray = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetDiscordRpcFormat(fmt) => {
+                self.settings.discord_rpc_format = fmt;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ExportSettingsJson => {
+                let path = self.paths.root.join("settings_export.json");
+                match serde_json::to_string_pretty(&self.settings)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => self.show_toast(format!("Exported settings to {}", path.display())),
+                    Err(e) => self.show_toast(format!("Export failed: {e}")),
+                }
+                Task::none()
+            }
+            Message::ImportSettingsJson => {
+                let path = self.paths.root.join("settings_export.json");
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| serde_json::from_str::<AppSettings>(&s).map_err(|e| e.to_string()))
+                {
+                    Ok(loaded) => {
+                        self.settings = loaded;
+                        let _ = self.db.save_settings(&self.settings);
+                        self.show_toast("Imported settings_export.json!".into());
+                    }
+                    Err(e) => self.show_toast(format!("Import failed: {e}")),
+                }
+                Task::none()
+            }
+            Message::ResetSettingsDefaults => {
+                self.settings = AppSettings::default();
+                let _ = self.db.save_settings(&self.settings);
+                self.show_toast("Settings reset to defaults".into());
+                Task::none()
+            }
+            Message::ToggleMinimizeToTray(on) => {
+                self.settings.minimize_to_tray = on;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleDiscordRpc(on) => {
+                self.settings.discord_rpc_enabled = on;
+                self.discord.update(PresenceUpdate::SetEnabled(on));
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ToggleBridgeEnabled(on) => {
+                self.settings.bridge_enabled = on;
+                let _ = self.db.save_settings(&self.settings);
+                self.show_toast("Restart RustyYTMusic to apply bridge binding change".into());
+                Task::none()
+            }
+            Message::TogglePearCompat(on) => {
+                self.settings.pear_compat_bridge = on;
+                let _ = self.db.save_settings(&self.settings);
+                self.show_toast("Restart RustyYTMusic to apply Pear compat port (26538)".into());
+                Task::none()
+            }
+            Message::SetCacheMaxMb(mb) => {
+                self.settings.cache_max_mb = mb;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ClearAudioCache => {
+                let _ = self.db.clear_audio_cache();
+                self.audio_cache_bytes = 0;
+                self.show_toast("Cleared LRU audio cache".into());
+                Task::none()
+            }
+
+            // ---- Authentication ----
+            Message::StartGoogleSignIn => {
+                self.popover = ActivePopover::None;
+                self.show_toast("Opening Google Sign-In dialog...".into());
+                let wv_dir = self.paths.root.join("webview2_auth");
+                let rx = rytm_windows::auth_webview::launch_google_signin_dialog(wv_dir);
+                Task::perform(
+                    async move {
+                        match rx.await {
+                            Ok(Ok(cookie)) => Ok(cookie),
+                            Ok(Err(e)) => Err(e.to_string()),
+                            Err(_) => Err("Sign-in cancelled".into()),
+                        }
+                    },
+                    Message::GoogleSignInCompleted,
+                )
+            }
+            Message::GoogleSignInCompleted(res) => match res {
+                Ok(cookie) => self.apply_new_cookie(cookie),
+                Err(e) => {
+                    self.show_toast(format!("Sign-in failed: {e}"));
+                    Task::none()
+                }
+            },
+            Message::ImportYtmDesktopCookies => {
+                self.popover = ActivePopover::None;
+                match import_ytm_desktop_cookies() {
+                    Ok(cookie) => self.apply_new_cookie(cookie),
+                    Err(e) => {
+                        self.show_toast(format!("Import failed: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::ManualCookieInputChanged(s) => {
+                self.manual_cookie_input = s;
+                Task::none()
+            }
+            Message::SaveManualCookie => {
+                let c = self.manual_cookie_input.trim().to_string();
+                if c.is_empty() {
+                    return Task::none();
+                }
+                self.manual_cookie_input.clear();
+                self.popover = ActivePopover::None;
+                self.apply_new_cookie(c)
+            }
+            Message::SignOut => {
+                let _ = delete_encrypted_cookie(&self.paths.auth_file);
+                self.client.set_cookie(None);
+                self.account = AccountInfo::default();
+                self.remote_playlists.clear();
+                self.liked_songs.clear();
+                self.popover = ActivePopover::None;
+                self.show_toast("Signed out — now browsing anonymously".into());
+                Self::fetch_home_task(self.client.clone(), None)
+            }
+            Message::AccountInfoLoaded(info) => {
+                let was_signed_in = self.account.signed_in;
+                self.account = info;
+                if was_signed_in && !self.account.signed_in {
+                    self.show_toast(
+                        "YouTube session expired or missing PSIDTS — click Account to re-import or sign in."
+                            .into(),
+                    );
+                }
+                Task::none()
+            }
+            Message::CheckForUpdates => {
+                self.update_checking = true;
+                self.update_status = "Checking GitHub Releases…".into();
+                Self::check_updates_task()
+            }
+            Message::UpdateCheckFinished(res) => {
+                self.update_checking = false;
+                match res {
+                    Ok(Some(info)) => {
+                        let ver = info.version.clone();
+                        self.available_update = Some(info);
+                        self.update_status = format!("Update available: v{ver}");
+                        self.show_toast(format!(
+                            "RustyYTMusic v{ver} is available! Check Settings → Updates."
+                        ));
+                    }
+                    Ok(None) => {
+                        self.available_update = None;
+                        self.update_status = format!(
+                            "You are up to date (v{}).",
+                            env!("CARGO_PKG_VERSION")
+                        );
+                    }
+                    Err(e) => {
+                        self.update_status = format!("Update check failed: {e}");
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenUpdatePage(url) => {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &url])
+                    .spawn();
+                Task::none()
+            }
+            Message::DismissToast => {
+                self.toast = None;
+                Task::none()
+            }
+        }
+    }
+
+    pub fn view(&self, id: window::Id) -> Element<'_, Message> {
+        if Some(id) == self.mini_window_id {
+            return views::mini_player::view(self, id);
+        }
+
+        let pal = self.palette();
+        let base_bg = pal.surfaces.base;
+
+        let s = crate::i18n::tr(self.settings.language);
+        let main_view: Element<'_, Message> = match &self.route {
+            Route::Home => views::home::view(self, &self.home_feed, s.home, self.home_loading),
+            Route::Explore => {
+                views::home::view(self, &self.explore_feed, s.explore, self.explore_loading)
+            }
+            Route::Search => views::search::view(self),
+            Route::Library => views::library::view(self),
+            Route::Playlist(_) => views::playlist::view(self),
+            Route::Artist(_) => views::artist::view(self),
+            Route::LyricsFull => views::lyrics_view::view(self),
+            Route::Settings => views::settings::view(self),
+        };
+
+        // Super-clean 2-column Spotify/YTMusic shell: slim sidebar + full-bleed center view (NO right panel!)
+        let center_pane: Element<'_, Message> = if self.now_playing_open {
+            views::now_playing::view(self)
+        } else {
+            container(main_view)
+                .style(theme::shell_panel_style(pal))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
+
+        let body_row = row![views::sidebar::view(self), center_pane]
+            .spacing(8)
+            .height(Length::Fill);
+
+        let shell = container(
+            column![
+                views::titlebar::view(self, id),
+                container(body_row)
+                    .padding([0, 8])
+                    .height(Length::Fill)
+                    .width(Length::Fill),
+                views::player_bar::view(self),
+            ]
+            .spacing(6),
+        )
+        .style(move |_| container::Style {
+            background: Some(Background::Color(base_bg)),
+            ..Default::default()
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let mut layers = stack![shell];
+
+        if let Some(overlay) = views::modals::overlay_view(self) {
+            layers = layers.push(overlay);
+        }
+
+        if let Some((msg, _)) = &self.toast {
+            let toast_pill = container(
+                button(text(msg.as_str()).size(12).color(TEXT_PRIMARY))
+                    .on_press(Message::DismissToast)
+                    .style(theme::ghost_button_style)
+                    .padding([9, 18]),
+            )
+            .style(theme::popover_style);
+
+            layers = layers.push(
+                container(toast_pill)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::End)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 98.0,
+                        left: 0.0,
+                    }),
+            );
+        }
+
+        layers.into()
+    }
+
+    // ---- Internal Helpers ----
+
+    fn show_toast(&mut self, msg: String) {
+        info!("Toast: {msg}");
+        self.toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+    }
+
+    fn check_updates_task() -> Task<Message> {
+        Task::perform(
+            async move {
+                let http = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(8))
+                    .user_agent(concat!("RustyYTMusic/", env!("CARGO_PKG_VERSION")))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let resp = http
+                    .get("https://api.github.com/repos/FudgeCZ/RustyYTMusic/releases/latest")
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    return Ok(None);
+                }
+                if !resp.status().is_success() {
+                    return Err(format!("GitHub returned HTTP {}", resp.status()));
+                }
+                let doc: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+                let tag = doc
+                    .get("tag_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim_start_matches('v')
+                    .to_string();
+                if tag.is_empty() || !is_newer_version(&tag, env!("CARGO_PKG_VERSION")) {
+                    return Ok(None);
+                }
+                let html_url = doc
+                    .get("html_url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("https://github.com/FudgeCZ/RustyYTMusic/releases/latest")
+                    .to_string();
+                let download_url = doc
+                    .get("assets")
+                    .and_then(|v| v.as_array())
+                    .and_then(|assets| {
+                        assets.iter().find_map(|a| {
+                            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            if name.ends_with(".exe") && name.to_lowercase().contains("setup") {
+                                a.get("browser_download_url")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                            } else {
+                                None
+                            }
+                        })
+                    });
+                Ok(Some(UpdateInfo {
+                    version: tag,
+                    html_url,
+                    download_url,
+                }))
+            },
+            Message::UpdateCheckFinished,
+        )
+    }
+
+    pub fn card_accent_color(&self, url: Option<&str>) -> Color {
+        url.and_then(|u| self.art_colors.get(u))
+            .copied()
+            .unwrap_or_else(|| self.palette().accent)
+    }
+
+    fn apply_new_cookie(&mut self, cookie: String) -> Task<Message> {
+        if let Err(e) = save_encrypted_cookie(&self.paths.auth_file, &cookie) {
+            self.show_toast(format!("Failed to encrypt session with DPAPI: {e}"));
+            return Task::none();
+        }
+        self.client.set_cookie(Some(cookie));
+        self.account.signed_in = true;
+        self.show_toast("Signed in to YouTube Music!".into());
+        Task::batch([
+            Self::fetch_account_task(self.client.clone()),
+            Self::fetch_home_task(self.client.clone(), None),
+            Self::fetch_library_playlists_task(self.client.clone()),
+            Self::fetch_liked_songs_task(self.client.clone()),
+        ])
+    }
+
+    fn run_search(&mut self) -> Task<Message> {
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            return Task::none();
+        }
+        if self.route != Route::Search {
+            self.nav_back.push(self.route.clone());
+            self.nav_forward.clear();
+            self.route = Route::Search;
+        }
+        self.search_loading = true;
+        let client = self.client.clone();
+        Task::perform(
+            async move { client.search(&q).await.map_err(|e| e.to_string()) },
+            Message::SearchLoaded,
+        )
+    }
+
+    fn start_current_track(&mut self, start_ms: u64) -> Task<Message> {
+        let Some(track) = self.queue.current.clone() else {
+            return Task::none();
+        };
+        let _ = self.db.record_play(&track);
+        self.play_history = self.db.recent_history(80);
+        self.position_ms = start_ms;
+        self.duration_ms = track.duration_ms;
+        self.playback_state = PlaybackState::Loading;
+        self.preloaded_video_id = None;
+        self.lyrics_offset_ms = self.db.get_lyrics_offset(&track.video_id);
+        self.last_scrolled_lyric_key = None;
+        self.lyrics_content_h = 0.0;
+        if let Some(col) = track
+            .thumbnail_url
+            .as_ref()
+            .and_then(|u| self.art_colors.get(u))
+            .copied()
+        {
+            self.anim.ambient_target = col;
+            self.last_anim_instant = Instant::now();
+            if !self.settings.ambient_color_crossfade || !self.settings.animations_enabled {
+                self.anim.ambient_color = col;
+            }
+        }
+
+        let mut tasks = vec![self.resolve_stream_task(&track, start_ms, false)];
+
+        // Lyrics: check SQLite cache first, else fetch asynchronously
+        if let Some(cached) = self.db.get_cached_lyrics(&track.video_id) {
+            self.current_lyrics = Some(cached);
+            self.lyrics_loading = false;
+        } else {
+            self.current_lyrics = None;
+            self.lyrics_loading = true;
+            let fetcher = self.lyrics_fetcher.clone();
+            let priority = self.settings.lyrics_provider_priority;
+            let t_clone = track.clone();
+            let vid = track.video_id.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let res = fetcher
+                        .fetch_for_track_with_priority(&t_clone, priority)
+                        .await
+                        .map_err(|e| e.to_string());
+                    Message::LyricsLoaded {
+                        video_id: vid,
+                        result: res,
+                    }
+                },
+                |m| m,
+            ));
+        }
+
+        // Fetch Up Next Radio + Song/Video counterpart
+        if self.queue.needs_radio_refill() || track.counterpart_video_id.is_none() {
+            self.related_tracks.clear();
+            self.related_loading = true;
+            self.radio_fetching_for = Some(track.video_id.clone());
+            let client = self.client.clone();
+            let vid = track.video_id.clone();
+            tasks.push(Task::perform(
+                async move {
+                    let (tracks, counterpart, related_browse_id) = client
+                        .get_next_full(&vid, None)
+                        .await
+                        .unwrap_or_default();
+                    Message::RadioLoaded {
+                        for_video_id: vid,
+                        tracks,
+                        counterpart_video_id: counterpart,
+                        related_browse_id,
+                    }
+                },
+                |m| m,
+            ));
+        }
+
+        // Ensure current track artwork is downloaded
+        if let Some(url) = &track.thumbnail_url {
+            tasks.push(self.enqueue_artwork_downloads(vec![url.clone()]));
+        }
+
+        self.push_smtc_metadata();
+        self.sync_external_states(true);
+        Task::batch(tasks)
+    }
+
+    fn resolve_stream_task(&self, track: &Track, start_ms: u64, preload: bool) -> Task<Message> {
+        let vid = track.video_id.clone();
+        let dur_hint = track.duration_ms;
+
+        // 1. Offline download hit -> instant local playback
+        if let Some(offline) = self.db.get_offline_path(&vid) {
+            return Task::done(Message::StreamResolved {
+                video_id: vid,
+                start_ms,
+                preload,
+                result: Ok(ResolvedAudioReady::Local {
+                    path: offline,
+                    loudness_db: track.loudness_db,
+                    duration_ms: dur_hint,
+                }),
+            });
+        }
+
+        // 2. LRU Audio Cache hit -> instant local playback
+        if let Some(cached) = self.db.get_cached_audio(&vid) {
+            return Task::done(Message::StreamResolved {
+                video_id: vid,
+                start_ms,
+                preload,
+                result: Ok(ResolvedAudioReady::Local {
+                    path: cached,
+                    loudness_db: track.loudness_db,
+                    duration_ms: dur_hint,
+                }),
+            });
+        }
+
+        // 3. Resolve live stream URL via Innertube (+ optional yt-dlp fallback)
+        let resolver = self.stream_resolver.clone();
+        let quality = self.settings.audio_quality;
+        Task::perform(
+            async move {
+                let res = resolver
+                    .resolve(&vid, quality)
+                    .await
+                    .map(|s| ResolvedAudioReady::Remote {
+                        url: s.url,
+                        content_length: s.content_length,
+                        user_agent: s.user_agent,
+                        loudness_db: s.loudness_db,
+                        duration_ms: if s.duration_ms > 0 { s.duration_ms } else { dur_hint },
+                    })
+                    .map_err(|e| e.to_string());
+                Message::StreamResolved {
+                    video_id: vid,
+                    start_ms,
+                    preload,
+                    result: res,
+                }
+            },
+            |m| m,
+        )
+    }
+
+    fn spawn_offline_download(&self, track: Track) -> Task<Message> {
+        let resolver = self.stream_resolver.clone();
+        let http = self.client.http().clone();
+        let quality = self.settings.audio_quality;
+        let out_dir = self
+            .settings
+            .offline_dir
+            .clone()
+            .unwrap_or_else(|| self.paths.default_offline_dir.clone());
+        let vid = track.video_id.clone();
+
+        Task::perform(
+            async move {
+                let res = (async {
+                    let stream = resolver.resolve(&vid, quality).await?;
+                    tokio::fs::create_dir_all(&out_dir).await?;
+                    let dest = out_dir.join(format!("{vid}.m4a"));
+                    let bytes = http
+                        .get(&stream.url)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .bytes()
+                        .await?;
+                    let len = bytes.len() as u64;
+                    tokio::fs::write(&dest, &bytes).await?;
+                    Ok::<_, anyhow::Error>((dest, len))
+                })
+                .await
+                .map_err(|e| e.to_string());
+
+                Message::OfflineDownloadFinished {
+                    video_id: vid,
+                    result: res,
+                }
+            },
+            |m| m,
+        )
+    }
+
+    fn handle_tick(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+
+        // Clear expired toast
+        if let Some((_, exp)) = &self.toast {
+            if Instant::now() >= *exp {
+                self.toast = None;
+            }
+        }
+
+        // Sleep Timer fade-out & pause
+        if let Some(dl) = self.sleep_deadline {
+            let now = Instant::now();
+            if now >= dl {
+                self.sleep_deadline = None;
+                self.audio.send(AudioCommand::Pause);
+                self.audio.send(AudioCommand::SetVolume(self.settings.volume));
+                self.show_toast("Sleep Timer paused playback".into());
+            } else {
+                let rem = dl.duration_since(now).as_secs_f32();
+                if rem <= 3.0 {
+                    let factor = (rem / 3.0).clamp(0.0, 1.0);
+                    self.audio
+                        .send(AudioCommand::SetVolume(self.settings.volume * factor));
+                }
+            }
+        }
+
+        // 1. Drain Audio Engine events
+        while let Ok(ev) = self.audio_rx.try_recv() {
+            match ev {
+                AudioEvent::StateChanged(st) => {
+                    self.playback_state = st;
+                    self.sync_external_states(true);
+                }
+                AudioEvent::Position {
+                    position_ms,
+                    duration_ms,
+                    ..
+                } => {
+                    self.position_ms = position_ms;
+                    if duration_ms > 0 {
+                        self.duration_ms = duration_ms;
+                        if let Some(cur) = self.queue.current.as_mut() {
+                            if cur.duration_ms == 0 {
+                                cur.duration_ms = duration_ms;
+                            }
+                        }
+                    }
+                    // Gapless / Crossfade pre-buffer trigger
+                    let preload_window_ms =
+                        ((self.settings.crossfade_secs as u64) + 5).max(15) * 1000;
+                    if self.duration_ms > 0
+                        && self.duration_ms.saturating_sub(self.position_ms) <= preload_window_ms
+                    {
+                        if let Some(next_track) = self.queue.peek_next().cloned() {
+                            if self.preloaded_video_id.as_deref() != Some(next_track.video_id.as_str()) {
+                                self.preloaded_video_id = Some(next_track.video_id.clone());
+                                tasks.push(self.resolve_stream_task(&next_track, 0, true));
+                            }
+                        }
+                    }
+                    // Periodically refresh SMTC timeline (1 Hz) + Bridge snapshot
+                    if self.last_smtc_timeline.elapsed() >= Duration::from_secs(1) {
+                        self.last_smtc_timeline = Instant::now();
+                        self.sync_external_states(true);
+                    }
+                    let scroll_task = self.maybe_auto_scroll_lyrics();
+                    tasks.push(scroll_task);
+                }
+                AudioEvent::TransitionedToPreloaded { video_id } => {
+                    if self.sleep_end_of_track {
+                        self.sleep_end_of_track = false;
+                        self.audio.send(AudioCommand::Pause);
+                        self.show_toast("Sleep Timer paused at end of track".into());
+                    }
+                    // Advance queue cleanly to match preloaded track
+                    let _ = self.queue.next_track(false);
+                    self.preloaded_video_id = None;
+                    self.position_ms = 0;
+                    if let Some(cur) = self.queue.current.clone() {
+                        if cur.video_id == video_id {
+                            let _ = self.db.record_play(&cur);
+                            self.duration_ms = cur.duration_ms;
+                            self.lyrics_offset_ms = self.db.get_lyrics_offset(&cur.video_id);
+                            self.current_lyrics = self.db.get_cached_lyrics(&cur.video_id);
+                            self.last_scrolled_lyric_key = None;
+                            self.lyrics_content_h = 0.0;
+                            if let Some(col) = cur
+                                .thumbnail_url
+                                .as_ref()
+                                .and_then(|u| self.art_colors.get(u))
+                                .copied()
+                            {
+                                self.anim.ambient_target = col;
+                                self.last_anim_instant = Instant::now();
+                                if !self.settings.ambient_color_crossfade
+                                    || !self.settings.animations_enabled
+                                {
+                                    self.anim.ambient_color = col;
+                                }
+                            }
+                            if self.current_lyrics.is_none() {
+                                self.lyrics_loading = true;
+                                let fetcher = self.lyrics_fetcher.clone();
+                                let vid = cur.video_id.clone();
+                                tasks.push(Task::perform(
+                                    async move {
+                                        let res = fetcher
+                                            .fetch_for_track(&cur)
+                                            .await
+                                            .map_err(|e| e.to_string());
+                                        Message::LyricsLoaded {
+                                            video_id: vid,
+                                            result: res,
+                                        }
+                                    },
+                                    |m| m,
+                                ));
+                            }
+                            self.push_smtc_metadata();
+                            self.sync_external_states(true);
+                        }
+                    }
+                }
+                AudioEvent::TrackEnded { .. } => {
+                    if self.sleep_end_of_track {
+                        self.sleep_end_of_track = false;
+                        self.show_toast("Sleep Timer paused at end of track".into());
+                    } else if self.queue.next_track(false).is_some() {
+                        tasks.push(self.start_current_track(0));
+                    }
+                }
+                AudioEvent::StreamCached {
+                    video_id,
+                    path,
+                    size_bytes,
+                } => {
+                    let max_bytes = self.settings.cache_max_mb * 1024 * 1024;
+                    let _ = self
+                        .db
+                        .record_cached_audio(&video_id, &path, size_bytes, max_bytes);
+                    self.audio_cache_bytes = self.db.audio_cache_size_bytes();
+                }
+                AudioEvent::Error(e) => {
+                    self.show_toast(e);
+                }
+            }
+        }
+
+        // 2. Drain WinRT SMTC callbacks
+        let mut smtc_cmds = Vec::new();
+        if let Some(rx) = self.smtc_rx.as_mut() {
+            while let Ok(c) = rx.try_recv() {
+                smtc_cmds.push(c);
+            }
+        }
+        for cmd in smtc_cmds {
+            match cmd {
+                SmtcCommand::Play => self.audio.send(AudioCommand::Resume),
+                SmtcCommand::Pause => self.audio.send(AudioCommand::Pause),
+                SmtcCommand::Stop => self.audio.send(AudioCommand::Stop),
+                SmtcCommand::Next => tasks.push(self.update(Message::NextTrack)),
+                SmtcCommand::Previous => tasks.push(self.update(Message::PrevTrack)),
+                SmtcCommand::Seek(ms) => tasks.push(self.update(Message::SeekMs(ms))),
+                SmtcCommand::SetShuffle(on) => {
+                    self.queue.set_shuffle(on);
+                    self.sync_external_states(false);
+                }
+                SmtcCommand::SetRepeat(r) => {
+                    self.queue.repeat = r;
+                    self.sync_external_states(false);
+                }
+            }
+        }
+
+        // 3. Drain FluentFlyout HTTP Bridge commands
+        let mut bridge_cmds = Vec::new();
+        if let Some(rx) = self.bridge_rx.as_mut() {
+            while let Ok(c) = rx.try_recv() {
+                bridge_cmds.push(c);
+            }
+        }
+        for cmd in bridge_cmds {
+            match cmd {
+                BridgeCommand::ToggleShuffle => tasks.push(self.update(Message::ToggleShuffle)),
+                BridgeCommand::CycleRepeat => tasks.push(self.update(Message::CycleRepeat)),
+                BridgeCommand::PlayPause => tasks.push(self.update(Message::TogglePlayPause)),
+                BridgeCommand::Next => tasks.push(self.update(Message::NextTrack)),
+                BridgeCommand::Previous => tasks.push(self.update(Message::PrevTrack)),
+            }
+        }
+
+        // 4. Poll System Tray events
+        let tray_cmds = self
+            .tray
+            .as_ref()
+            .map(|t| t.poll_events())
+            .unwrap_or_default();
+        for cmd in tray_cmds {
+            match cmd {
+                TrayCommand::ToggleShow => {
+                    // Debounce rapid clicks / menu+click double fires (prevents show->hide immediately)
+                    let now = Instant::now();
+                    let debounced = self
+                        .last_tray_toggle
+                        .map(|prev| now.duration_since(prev) < Duration::from_millis(350))
+                        .unwrap_or(false);
+                    if !debounced {
+                        self.last_tray_toggle = Some(now);
+                        if let Some(id) = self.main_window_id {
+                            let currently_visible = if self.main_hwnd != 0 {
+                                !self.main_hidden && is_window_actually_visible(self.main_hwnd)
+                            } else {
+                                !self.main_hidden
+                            };
+                            if currently_visible {
+                                self.main_hidden = true;
+                                tasks.push(window::set_mode(id, window::Mode::Hidden));
+                            } else {
+                                self.main_hidden = false;
+                                tasks.push(window::set_mode(id, window::Mode::Windowed));
+                                tasks.push(window::minimize(id, false));
+                                tasks.push(window::gain_focus(id));
+                            }
+                        }
+                    }
+                }
+                TrayCommand::PlayPause => tasks.push(self.update(Message::TogglePlayPause)),
+                TrayCommand::Next => tasks.push(self.update(Message::NextTrack)),
+                TrayCommand::Previous => tasks.push(self.update(Message::PrevTrack)),
+                TrayCommand::ToggleMiniPlayer => tasks.push(self.update(Message::ToggleMiniPlayer)),
+                TrayCommand::Quit => return iced::exit(),
+            }
+        }
+
+        // 5. Poll Global Hotkeys
+        let hk_cmds = self
+            .hotkeys
+            .as_ref()
+            .map(|h| h.poll_events())
+            .unwrap_or_default();
+        for cmd in hk_cmds {
+            match cmd {
+                HotkeyCommand::PlayPause => tasks.push(self.update(Message::TogglePlayPause)),
+                HotkeyCommand::Next => tasks.push(self.update(Message::NextTrack)),
+                HotkeyCommand::Previous => tasks.push(self.update(Message::PrevTrack)),
+                HotkeyCommand::Like => {
+                    if let Some(cur) = self.queue.current.clone() {
+                        tasks.push(self.update(Message::ToggleLike(cur)));
+                    }
+                }
+                HotkeyCommand::ToggleMiniPlayer => {
+                    tasks.push(self.update(Message::ToggleMiniPlayer))
+                }
+            }
+        }
+
+        // 6. Optional built-in mouse-free UI self-test runner
+        if self.self_test.is_some() {
+            tasks.push(crate::self_test::tick(self));
+        }
+
+        Task::batch(tasks)
+    }
+
+    fn push_smtc_metadata(&self) {
+        let Some(smtc) = &self.smtc else {
+            return;
+        };
+        let Some(track) = &self.queue.current else {
+            return;
+        };
+        let thumb = track
+            .thumbnail_url
+            .as_ref()
+            .and_then(|u| self.art_bytes.get(u))
+            .cloned();
+        smtc.set_metadata(&SmtcMetadata {
+            title: track.title.clone(),
+            artist: track.artist_display(),
+            album: track
+                .album
+                .as_ref()
+                .map(|a| a.name.clone())
+                .unwrap_or_default(),
+            thumbnail_bytes: thumb,
+        });
+    }
+
+    fn sync_external_states(&self, include_timeline: bool) {
+        let is_playing = self.playback_state == PlaybackState::Playing;
+        let is_stopped = self.playback_state == PlaybackState::Stopped;
+
+        if let Some(smtc) = &self.smtc {
+            smtc.set_status(is_playing, is_stopped);
+            smtc.set_shuffle_repeat(self.queue.shuffle, self.queue.repeat);
+            if include_timeline {
+                smtc.set_timeline(self.position_ms, self.duration_ms);
+            }
+        }
+
+        if let Some(bridge) = &self.bridge {
+            let song_payload = self.queue.current.as_ref().map(|t| BridgeSongPayload {
+                video_id: t.video_id.clone(),
+                title: t.title.clone(),
+                artist: t.artist_display(),
+                album: t.album.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+                image_src: t.thumbnail_url.clone(),
+                is_paused: !is_playing,
+                elapsed_seconds: self.position_ms / 1000,
+                song_duration: self.duration_ms / 1000,
+                like_status: rytm_windows::BridgeSnapshot::like_status_str(t.like_status),
+            });
+            let sh = self.queue.shuffle;
+            let rep = self.queue.repeat;
+            let lyr = self.current_lyrics.clone();
+            bridge.update_snapshot(|snap| {
+                snap.song = song_payload;
+                snap.shuffle = sh;
+                snap.repeat = rep;
+                snap.lyrics = lyr;
+            });
+        }
+
+        if let Some(t) = &self.queue.current {
+            if is_playing {
+                self.discord.update(PresenceUpdate::Playing {
+                    title: t.title.clone(),
+                    artist: t.artist_display(),
+                    album: t.album.as_ref().map(|a| a.name.clone()).unwrap_or_default(),
+                    thumbnail_url: t.thumbnail_url.clone(),
+                    elapsed_secs: self.position_ms / 1000,
+                    duration_secs: self.duration_ms / 1000,
+                });
+            } else if !is_stopped {
+                self.discord.update(PresenceUpdate::Paused {
+                    title: t.title.clone(),
+                    artist: t.artist_display(),
+                    thumbnail_url: t.thumbnail_url.clone(),
+                });
+            } else {
+                self.discord.update(PresenceUpdate::Clear);
+            }
+        }
+    }
+
+    fn enqueue_artwork_downloads(&mut self, urls: Vec<String>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        for url in urls.into_iter().take(120) {
+            if url.is_empty()
+                || self.art_cache.contains_key(&url)
+                || self.art_inflight.contains(&url)
+            {
+                continue;
+            }
+            self.art_inflight.insert(url.clone());
+            let http = self.client.http().clone();
+            let hd_url = rytm_innertube::parsers::upgrade_thumbnail_url(&url);
+            tasks.push(Task::perform(
+                async move {
+                    let mut data = match http.get(&hd_url).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            r.bytes().await.map(|b| b.to_vec()).unwrap_or_default()
+                        }
+                        _ => Vec::new(),
+                    };
+                    if data.is_empty() && hd_url != url {
+                        data = match http.get(&url).send().await {
+                            Ok(r) if r.status().is_success() => {
+                                r.bytes().await.map(|b| b.to_vec()).unwrap_or_default()
+                            }
+                            _ => Vec::new(),
+                        };
+                    }
+                    Message::ArtworkLoaded { url, bytes: data }
+                },
+                |m| m,
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    pub fn estimate_lyric_center_y(
+        &self,
+        lyrics: &LyricsData,
+        active_idx: usize,
+        is_full: bool,
+    ) -> f32 {
+        let vp_h = self.lyrics_viewport_h.max(240.0);
+        let top_spacer = (vp_h * 0.5).max(200.0);
+        let spacing = if is_full { 14.0_f32 } else { 12.0_f32 };
+        let top_pad = 12.0_f32;
+        let btn_pad_v = if is_full { 20.0_f32 } else { 16.0_f32 };
+        let base_sz = if is_full {
+            self.settings.lyrics_font_size.clamp(18, 36) as f32
+        } else {
+            self.settings.lyrics_font_size.clamp(16, 36) as f32
+        };
+        let content_w = if is_full {
+            (self.lyrics_viewport_w.min(820.0) - 84.0).max(180.0)
+        } else {
+            (self.lyrics_viewport_w - 56.0).max(160.0)
+        };
+
+        // Measure all lines first so we can self-calibrate against real Iced content_bounds height!
+        let mut heights = Vec::with_capacity(lyrics.lines.len());
+        let mut est_total_lines_h = 0.0_f32;
+        for (i, line) in lyrics.lines.iter().enumerate() {
+            let is_active = i == active_idx;
+            let font_sz = if is_active {
+                if is_full { base_sz + 5.0 } else { base_sz + 3.0 }
+            } else if is_full {
+                (base_sz - 2.0).max(12.0)
+            } else {
+                (base_sz - 3.0).max(12.0)
+            };
+            let display_len = if self.settings.lyrics_show_timestamps && lyrics.is_synced {
+                line.text.chars().count() + 8
+            } else {
+                line.text.chars().count().max(1)
+            };
+            let avg_char_w = font_sz * if is_active { 0.50 } else { 0.45 };
+            let chars_per_line = (content_w / avg_char_w).max(10.0);
+            let wrapped_lines = (display_len as f32 / chars_per_line).ceil().clamp(1.0, 5.0);
+            let line_h = wrapped_lines * (font_sz * 1.28) + btn_pad_v;
+            est_total_lines_h += line_h + spacing;
+            heights.push(line_h);
+        }
+
+        // Exact self-calibration: eliminates cumulative drift across 50-100 wrapped lines!
+        let scale = if self.lyrics_content_h > top_spacer * 2.0 + 40.0 && est_total_lines_h > 10.0 {
+            let real_lines_h = (self.lyrics_content_h - top_spacer * 2.0 - top_pad * 2.0).max(1.0);
+            (real_lines_h / est_total_lines_h).clamp(0.45, 2.2)
+        } else {
+            1.0
+        };
+
+        let mut offset_from_spacer = spacing * scale;
+        let mut center_offset = offset_from_spacer;
+        for (i, h) in heights.iter().enumerate() {
+            let sh = *h * scale;
+            if i == active_idx {
+                center_offset = offset_from_spacer + sh * 0.5;
+                break;
+            }
+            offset_from_spacer += sh + spacing * scale;
+        }
+
+        let center_y = top_pad + top_spacer + center_offset;
+        let target = (center_y - vp_h * 0.5).max(0.0);
+        if self.lyrics_content_h > vp_h {
+            target.min((self.lyrics_content_h - vp_h).max(0.0))
+        } else {
+            target
+        }
+    }
+
+    pub fn maybe_auto_scroll_lyrics(&mut self) -> Task<Message> {
+        let np_lyrics = self.now_playing_open && self.np_tab == NowPlayingTab::Lyrics;
+        let full_lyrics = !self.now_playing_open && self.route == Route::LyricsFull;
+        if !np_lyrics && !full_lyrics {
+            return Task::none();
+        }
+        let Some(track) = &self.queue.current else {
+            return Task::none();
+        };
+        let Some(lyrics) = &self.current_lyrics else {
+            return Task::none();
+        };
+        if !lyrics.is_synced || lyrics.lines.is_empty() {
+            return Task::none();
+        }
+        let offset_total = self.lyrics_offset_ms + self.settings.lyrics_global_offset_ms;
+        let adjusted_ms = self.position_ms as i64 + offset_total;
+        let Some(active_idx) = lyrics.active_line_index(adjusted_ms) else {
+            return Task::none();
+        };
+        let key = (track.video_id.clone(), active_idx);
+        let was_reset = self.last_scrolled_lyric_key.is_none();
+        if self.last_scrolled_lyric_key.as_ref() == Some(&key) {
+            return Task::none();
+        }
+        self.last_scrolled_lyric_key = Some(key);
+        self.last_anim_instant = Instant::now();
+
+        let target_y = self.estimate_lyric_center_y(lyrics, active_idx, full_lyrics);
+        let immediate = was_reset && !self.settings.animations_enabled;
+        self.anim
+            .set_lyrics_target(target_y, immediate, self.settings.animations_enabled);
+
+        if immediate {
+            let id = if np_lyrics {
+                np_lyrics_scroll_id()
+            } else {
+                full_lyrics_scroll_id()
+            };
+            operation::scroll_to(
+                id,
+                scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(self.anim.lyrics_scroll_y),
+                },
+            )
+        } else {
+            Task::none()
+        }
+    }
+
+    fn find_track_anywhere(&self, video_id: &str) -> Option<Track> {
+        if let Some(t) = &self.queue.current {
+            if t.video_id == video_id {
+                return Some(t.clone());
+            }
+        }
+        if let Some(pl) = &self.active_playlist {
+            if let Some(t) = pl.tracks.iter().find(|t| t.video_id == video_id) {
+                return Some(t.clone());
+            }
+        }
+        for s in &self.home_feed.sections {
+            if let Some(t) = s.tracks.iter().find(|t| t.video_id == video_id) {
+                return Some(t.clone());
+            }
+        }
+        if let Some(sr) = &self.search_results {
+            if let Some(t) = sr
+                .songs
+                .iter()
+                .chain(sr.videos.iter())
+                .find(|t| t.video_id == video_id)
+            {
+                return Some(t.clone());
+            }
+        }
+        self.queue
+            .priority_queue
+            .iter()
+            .chain(self.queue.context_queue.iter())
+            .chain(self.play_history.iter())
+            .find(|t| t.video_id == video_id)
+            .cloned()
+    }
+
+    // ---- Async Fetch Task Builders ----
+
+    fn fetch_home_task(client: InnertubeClient, params: Option<String>) -> Task<Message> {
+        Task::perform(
+            async move {
+                client
+                    .get_home(params.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::HomeLoaded,
+        )
+    }
+
+    fn fetch_explore_task(client: InnertubeClient) -> Task<Message> {
+        Task::perform(
+            async move { client.get_explore().await.map_err(|e| e.to_string()) },
+            Message::ExploreLoaded,
+        )
+    }
+
+    fn fetch_account_task(client: InnertubeClient) -> Task<Message> {
+        Task::perform(
+            async move { client.get_account_info().await.unwrap_or_default() },
+            Message::AccountInfoLoaded,
+        )
+    }
+
+    fn fetch_library_playlists_task(client: InnertubeClient) -> Task<Message> {
+        Task::perform(
+            async move {
+                client
+                    .get_library_playlists()
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::LibraryPlaylistsLoaded,
+        )
+    }
+
+    fn fetch_liked_songs_task(client: InnertubeClient) -> Task<Message> {
+        Task::perform(
+            async move { client.get_liked_songs().await.map_err(|e| e.to_string()) },
+            Message::LikedSongsLoaded,
+        )
+    }
+}
+
+fn collect_feed_thumbs(feed: &HomeFeed) -> Vec<String> {
+    let mut urls = Vec::new();
+    for s in &feed.sections {
+        for t in &s.tracks {
+            if let Some(u) = &t.thumbnail_url {
+                urls.push(u.clone());
+            }
+        }
+        for c in &s.cards {
+            if let Some(u) = &c.thumbnail_url {
+                urls.push(u.clone());
+            }
+        }
+    }
+    urls
+}
+
+fn collect_search_thumbs(sr: &SearchResults) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Some(u) = sr.top_result.as_ref().and_then(|c| c.thumbnail_url.clone()) {
+        urls.push(u);
+    }
+    for t in sr.songs.iter().chain(sr.videos.iter()) {
+        if let Some(u) = &t.thumbnail_url {
+            urls.push(u.clone());
+        }
+    }
+    for c in sr
+        .albums
+        .iter()
+        .chain(sr.artists.iter())
+        .chain(sr.playlists.iter())
+    {
+        if let Some(u) = &c.thumbnail_url {
+            urls.push(u.clone());
+        }
+    }
+    urls
+}
+
+fn collect_playlist_thumbs(pl: &PlaylistDetail) -> Vec<String> {
+    let mut urls = Vec::new();
+    if let Some(u) = &pl.thumbnail_url {
+        urls.push(u.clone());
+    }
+    for t in &pl.tracks {
+        if let Some(u) = &t.thumbnail_url {
+            urls.push(u.clone());
+        }
+    }
+    urls
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    let parse = |s: &str| -> (u32, u32, u32) {
+        let mut parts = s.trim_start_matches('v').split('.').map(|p| {
+            p.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .unwrap_or(0)
+        });
+        (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        )
+    };
+    parse(latest) > parse(current)
+}

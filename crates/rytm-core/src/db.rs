@@ -1,0 +1,582 @@
+use crate::models::{AppSettings, LyricsData, PlaylistDetail, PlaylistSummary, Track};
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let db = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pinned_playlists (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                subtitle TEXT NOT NULL,
+                thumbnail_url TEXT,
+                is_local INTEGER NOT NULL DEFAULT 0,
+                pinned_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS local_playlists (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS local_playlist_tracks (
+                playlist_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                video_id TEXT NOT NULL,
+                track_json TEXT NOT NULL,
+                PRIMARY KEY (playlist_id, position)
+            );
+
+            CREATE TABLE IF NOT EXISTS play_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                video_id TEXT NOT NULL,
+                track_json TEXT NOT NULL,
+                played_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_played_at ON play_history(played_at DESC);
+
+            CREATE TABLE IF NOT EXISTS lyrics_cache (
+                cache_key TEXT PRIMARY KEY,
+                lyrics_json TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS lyrics_offsets (
+                video_id TEXT PRIMARY KEY,
+                offset_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS lru_audio_cache (
+                video_id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                last_accessed INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS offline_tracks (
+                video_id TEXT PRIMARY KEY,
+                file_path TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                track_json TEXT NOT NULL,
+                downloaded_at INTEGER NOT NULL
+            );
+            ",
+        )?;
+        Ok(())
+    }
+
+    // ---- Settings ----
+    pub fn load_settings(&self) -> AppSettings {
+        let conn = self.conn.lock().unwrap();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = 'app_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        val.and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
+        let json = serde_json::to_string(settings)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    // ---- Pinned playlists ----
+    pub fn list_pinned_playlists(&self) -> Vec<PlaylistSummary> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT id, title, subtitle, thumbnail_url, is_local FROM pinned_playlists ORDER BY pinned_at ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], |r| {
+            Ok(PlaylistSummary {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                subtitle: r.get(2)?,
+                thumbnail_url: r.get(3)?,
+                is_local: r.get::<_, i64>(4)? != 0,
+                is_pinned: true,
+                track_count: None,
+            })
+        })
+        .ok()
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn pin_playlist(&self, summary: &PlaylistSummary) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO pinned_playlists (id, title, subtitle, thumbnail_url, is_local, pinned_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, subtitle = excluded.subtitle, thumbnail_url = excluded.thumbnail_url",
+            params![
+                summary.id,
+                summary.title,
+                summary.subtitle,
+                summary.thumbnail_url,
+                if summary.is_local { 1 } else { 0 },
+                now_unix(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn unpin_playlist(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM pinned_playlists WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---- Local playlists ----
+    pub fn create_local_playlist(&self, title: &str, description: Option<&str>) -> Result<String> {
+        let id = format!("local_{}_{}", now_unix(), rand::random::<u32>());
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO local_playlists (id, title, description, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, title, description, now_unix()],
+        )?;
+        Ok(id)
+    }
+
+    pub fn list_local_playlists(&self) -> Vec<PlaylistSummary> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT lp.id, lp.title, COALESCE(lp.description, 'Local Playlist'),
+                    (SELECT COUNT(*) FROM local_playlist_tracks lpt WHERE lpt.playlist_id = lp.id)
+             FROM local_playlists lp ORDER BY lp.created_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], |r| {
+            let count: i64 = r.get(3)?;
+            Ok(PlaylistSummary {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                subtitle: format!("{count} tracks • Local"),
+                thumbnail_url: None,
+                is_local: true,
+                is_pinned: false,
+                track_count: Some(count as usize),
+            })
+        })
+        .ok()
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default()
+    }
+
+    pub fn add_track_to_local_playlist(&self, playlist_id: &str, track: &Track) -> Result<()> {
+        let json = serde_json::to_string(track)?;
+        let conn = self.conn.lock().unwrap();
+        let next_pos: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(position), -1) + 1 FROM local_playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO local_playlist_tracks (playlist_id, position, video_id, track_json) VALUES (?1, ?2, ?3, ?4)",
+            params![playlist_id, next_pos, track.video_id, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_local_playlist(&self, playlist_id: &str) -> Option<PlaylistDetail> {
+        let conn = self.conn.lock().unwrap();
+        let (title, description): (String, Option<String>) = conn
+            .query_row(
+                "SELECT title, description FROM local_playlists WHERE id = ?1",
+                params![playlist_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()??;
+        let mut stmt = conn
+            .prepare("SELECT track_json FROM local_playlist_tracks WHERE playlist_id = ?1 ORDER BY position ASC")
+            .ok()?;
+        let tracks: Vec<Track> = stmt
+            .query_map(params![playlist_id], |r| r.get::<_, String>(0))
+            .ok()?
+            .filter_map(|s| s.ok())
+            .filter_map(|j| serde_json::from_str(&j).ok())
+            .collect();
+        let thumb = tracks.first().and_then(|t| t.thumbnail_url.clone());
+        Some(PlaylistDetail {
+            id: playlist_id.to_string(),
+            title,
+            description,
+            author: Some("You (Local)".to_string()),
+            year: None,
+            thumbnail_url: thumb,
+            is_album: false,
+            is_local: true,
+            tracks,
+            continuation: None,
+        })
+    }
+
+    // ---- Play history ----
+    pub fn record_play(&self, track: &Track) -> Result<()> {
+        let json = serde_json::to_string(track)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO play_history (video_id, track_json, played_at) VALUES (?1, ?2, ?3)",
+            params![track.video_id, json, now_unix()],
+        )?;
+        // Keep last 500 entries
+        conn.execute(
+            "DELETE FROM play_history WHERE id NOT IN (SELECT id FROM play_history ORDER BY played_at DESC LIMIT 500)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn recent_history(&self, limit: usize) -> Vec<Track> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn
+            .prepare("SELECT track_json FROM play_history ORDER BY played_at DESC LIMIT ?1")
+        {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        let mut seen = std::collections::HashSet::new();
+        stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))
+            .ok()
+            .map(|rows| {
+                rows.filter_map(|s| s.ok())
+                    .filter_map(|j| serde_json::from_str::<Track>(&j).ok())
+                    .filter(|t| seen.insert(t.video_id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    // ---- Lyrics cache & per-track offset ----
+    pub fn get_cached_lyrics(&self, key: &str) -> Option<LyricsData> {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT lyrics_json FROM lyrics_cache WHERE cache_key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        json.and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save_cached_lyrics(&self, key: &str, data: &LyricsData) -> Result<()> {
+        let json = serde_json::to_string(data)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO lyrics_cache (cache_key, lyrics_json, fetched_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(cache_key) DO UPDATE SET lyrics_json = excluded.lyrics_json, fetched_at = excluded.fetched_at",
+            params![key, json, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_lyrics_offset(&self, video_id: &str) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT offset_ms FROM lyrics_offsets WHERE video_id = ?1",
+            params![video_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+    }
+
+    pub fn set_lyrics_offset(&self, video_id: &str, offset_ms: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO lyrics_offsets (video_id, offset_ms) VALUES (?1, ?2)
+             ON CONFLICT(video_id) DO UPDATE SET offset_ms = excluded.offset_ms",
+            params![video_id, offset_ms],
+        )?;
+        Ok(())
+    }
+
+    // ---- LRU Audio Cache ----
+    pub fn get_cached_audio(&self, video_id: &str) -> Option<PathBuf> {
+        let conn = self.conn.lock().unwrap();
+        let path_str: Option<String> = conn
+            .query_row(
+                "SELECT file_path FROM lru_audio_cache WHERE video_id = ?1",
+                params![video_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(p) = path_str {
+            let pb = PathBuf::from(&p);
+            if pb.exists() {
+                let _ = conn.execute(
+                    "UPDATE lru_audio_cache SET last_accessed = ?1 WHERE video_id = ?2",
+                    params![now_unix(), video_id],
+                );
+                return Some(pb);
+            } else {
+                let _ = conn.execute(
+                    "DELETE FROM lru_audio_cache WHERE video_id = ?1",
+                    params![video_id],
+                );
+            }
+        }
+        None
+    }
+
+    pub fn record_cached_audio(
+        &self,
+        video_id: &str,
+        file_path: &Path,
+        size_bytes: u64,
+        max_bytes: u64,
+    ) -> Result<Vec<PathBuf>> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO lru_audio_cache (video_id, file_path, size_bytes, last_accessed)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(video_id) DO UPDATE SET file_path = excluded.file_path, size_bytes = excluded.size_bytes, last_accessed = excluded.last_accessed",
+            params![
+                video_id,
+                file_path.to_string_lossy().to_string(),
+                size_bytes as i64,
+                now_unix(),
+            ],
+        )?;
+
+        let mut total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM lru_audio_cache",
+            [],
+            |r| r.get(0),
+        )?;
+
+        let mut evicted = Vec::new();
+        if (total as u64) > max_bytes {
+            let mut stmt = conn.prepare(
+                "SELECT video_id, file_path, size_bytes FROM lru_audio_cache WHERE video_id != ?1 ORDER BY last_accessed ASC",
+            )?;
+            let rows: Vec<(String, String, i64)> = stmt
+                .query_map(params![video_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .filter_map(|r| r.ok())
+                .collect();
+            for (ev_id, ev_path, ev_size) in rows {
+                if (total as u64) <= max_bytes {
+                    break;
+                }
+                conn.execute(
+                    "DELETE FROM lru_audio_cache WHERE video_id = ?1",
+                    params![ev_id],
+                )?;
+                total -= ev_size;
+                let p = PathBuf::from(ev_path);
+                let _ = std::fs::remove_file(&p);
+                evicted.push(p);
+            }
+        }
+        Ok(evicted)
+    }
+
+    pub fn audio_cache_size_bytes(&self) -> u64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM lru_audio_cache",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as u64
+    }
+
+    pub fn clear_audio_cache(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT file_path FROM lru_audio_cache")?;
+        let paths: Vec<String> = stmt
+            .query_map([], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        for p in paths {
+            let _ = std::fs::remove_file(p);
+        }
+        conn.execute("DELETE FROM lru_audio_cache", [])?;
+        Ok(())
+    }
+
+    // ---- Offline Tracks ----
+    pub fn record_offline_track(
+        &self,
+        track: &Track,
+        file_path: &Path,
+        size_bytes: u64,
+    ) -> Result<()> {
+        let mut saved = track.clone();
+        saved.offline_path = Some(file_path.to_path_buf());
+        let json = serde_json::to_string(&saved)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO offline_tracks (video_id, file_path, size_bytes, track_json, downloaded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(video_id) DO UPDATE SET file_path = excluded.file_path, size_bytes = excluded.size_bytes, track_json = excluded.track_json",
+            params![
+                track.video_id,
+                file_path.to_string_lossy().to_string(),
+                size_bytes as i64,
+                json,
+                now_unix(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_offline_path(&self, video_id: &str) -> Option<PathBuf> {
+        let conn = self.conn.lock().unwrap();
+        let path_str: Option<String> = conn
+            .query_row(
+                "SELECT file_path FROM offline_tracks WHERE video_id = ?1",
+                params![video_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        path_str.map(PathBuf::from).filter(|p| p.exists())
+    }
+
+    pub fn list_offline_tracks(&self) -> Vec<Track> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn
+            .prepare("SELECT track_json, file_path FROM offline_tracks ORDER BY downloaded_at DESC")
+        {
+            Ok(s) => s,
+            Err(_) => return vec![],
+        };
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .ok()
+            .map(|rows| {
+                rows.filter_map(|r| r.ok())
+                    .filter_map(|(j, fp)| {
+                        let p = PathBuf::from(fp);
+                        if !p.exists() {
+                            return None;
+                        }
+                        let mut t: Track = serde_json::from_str(&j).ok()?;
+                        t.offline_path = Some(p);
+                        Some(t)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn remove_offline_track(&self, video_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(fp) = conn
+            .query_row(
+                "SELECT file_path FROM offline_tracks WHERE video_id = ?1",
+                params![video_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let _ = std::fs::remove_file(fp);
+        }
+        conn.execute(
+            "DELETE FROM offline_tracks WHERE video_id = ?1",
+            params![video_id],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        let mut s = AppSettings::default();
+        s.crossfade_secs = 6;
+        s.volume = 0.42;
+        db.save_settings(&s).unwrap();
+
+        let loaded = db.load_settings();
+        assert_eq!(loaded.crossfade_secs, 6);
+        assert!((loaded.volume - 0.42).abs() < 1e-6);
+    }
+
+    #[test]
+    fn lru_cache_evicts_oldest() {
+        let db = Database::open_in_memory().unwrap();
+        db.record_cached_audio("a", Path::new("nonexistent_a.m4a"), 600, 1000)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        db.record_cached_audio("b", Path::new("nonexistent_b.m4a"), 300, 1000)
+            .unwrap();
+        let evicted = db
+            .record_cached_audio("c", Path::new("nonexistent_c.m4a"), 500, 1000)
+            .unwrap();
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(db.audio_cache_size_bytes(), 800);
+    }
+}

@@ -1,0 +1,404 @@
+use crate::models::{RepeatMode, Track};
+use rand::seq::SliceRandom;
+use std::collections::VecDeque;
+
+/// Spotify-style 2-tier Playback Queue with YTMusic Autoplay Radio support.
+///
+/// Tier 1 (`priority_queue`): Tracks explicitly added via "Add to Queue" or "Play Next".
+///   Always play ahead of the context queue.
+/// Tier 2 (`context_queue`): Remaining tracks from the active album, playlist, search, or radio.
+#[derive(Debug, Clone)]
+pub struct PlaybackQueue {
+    pub history: Vec<Track>,
+    pub current: Option<Track>,
+    pub priority_queue: VecDeque<Track>,
+    pub context_queue: VecDeque<Track>,
+    pub context_label: Option<String>,
+    /// Original ordered context tracks (used to restore order when un-shuffling)
+    original_context: Vec<Track>,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub autoplay_radio: bool,
+}
+
+impl Default for PlaybackQueue {
+    fn default() -> Self {
+        Self {
+            history: Vec::new(),
+            current: None,
+            priority_queue: VecDeque::new(),
+            context_queue: VecDeque::new(),
+            context_label: None,
+            original_context: Vec::new(),
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            autoplay_radio: true,
+        }
+    }
+}
+
+impl PlaybackQueue {
+    /// Start playing a single track, replacing context queue (keeps explicit priority queue intact like Spotify).
+    pub fn play_track(&mut self, track: Track, context_label: Option<String>) {
+        if let Some(prev) = self.current.take() {
+            self.push_history(prev);
+        }
+        self.current = Some(track);
+        self.context_queue.clear();
+        self.original_context.clear();
+        self.context_label = context_label;
+    }
+
+    /// Start playing from a list (album/playlist/search) at `start_index`.
+    pub fn play_context(&mut self, tracks: Vec<Track>, start_index: usize, label: Option<String>) {
+        if tracks.is_empty() {
+            return;
+        }
+        let idx = start_index.min(tracks.len() - 1);
+        if let Some(prev) = self.current.take() {
+            self.push_history(prev);
+        }
+
+        self.original_context = tracks.clone();
+        self.context_label = label;
+        let chosen = tracks[idx].clone();
+        self.current = Some(chosen);
+
+        let mut remaining: Vec<Track> = tracks
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, t)| if i > idx { Some(t) } else { None })
+            .collect();
+
+        if self.shuffle {
+            // In shuffle mode, include tracks before idx as well so the whole playlist shuffles
+            let mut all_others: Vec<Track> = self
+                .original_context
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| if i != idx { Some(t.clone()) } else { None })
+                .collect();
+            let mut rng = rand::rng();
+            all_others.shuffle(&mut rng);
+            remaining = all_others;
+        }
+
+        self.context_queue = VecDeque::from(remaining);
+    }
+
+    /// Appends a track to Tier 1 ("Next in Queue" — Spotify behavior).
+    pub fn add_to_queue(&mut self, track: Track) {
+        self.priority_queue.push_back(track);
+    }
+
+    /// Prepends a track to the front of Tier 1 ("Play Next").
+    pub fn play_next(&mut self, track: Track) {
+        self.priority_queue.push_front(track);
+    }
+
+    /// Append autoplay/radio tracks to context queue without duplicating existing video IDs.
+    pub fn append_radio_tracks(&mut self, tracks: Vec<Track>) {
+        let cur_id = self.current.as_ref().map(|t| t.video_id.as_str());
+        for track in tracks {
+            let dup = cur_id == Some(track.video_id.as_str())
+                || self
+                    .context_queue
+                    .iter()
+                    .any(|t| t.video_id == track.video_id)
+                || self
+                    .priority_queue
+                    .iter()
+                    .any(|t| t.video_id == track.video_id);
+            if !dup {
+                self.context_queue.push_back(track);
+            }
+        }
+    }
+
+    pub fn clear_priority(&mut self) {
+        self.priority_queue.clear();
+    }
+
+    pub fn remove_priority(&mut self, index: usize) {
+        if index < self.priority_queue.len() {
+            self.priority_queue.remove(index);
+        }
+    }
+
+    pub fn move_priority(&mut self, from: usize, to: usize) {
+        if from >= self.priority_queue.len() || to >= self.priority_queue.len() || from == to {
+            return;
+        }
+        if let Some(item) = self.priority_queue.remove(from) {
+            self.priority_queue.insert(to, item);
+        }
+    }
+
+    pub fn remove_context(&mut self, index: usize) {
+        if index < self.context_queue.len() {
+            self.context_queue.remove(index);
+        }
+    }
+
+    /// Jump directly to an item in the priority queue.
+    pub fn jump_to_priority(&mut self, index: usize) -> Option<&Track> {
+        if index >= self.priority_queue.len() {
+            return None;
+        }
+        if let Some(prev) = self.current.take() {
+            self.push_history(prev);
+        }
+        for _ in 0..index {
+            if let Some(skipped) = self.priority_queue.pop_front() {
+                self.push_history(skipped);
+            }
+        }
+        self.current = self.priority_queue.pop_front();
+        self.current.as_ref()
+    }
+
+    /// Jump directly to an item in the context queue.
+    pub fn jump_to_context(&mut self, index: usize) -> Option<&Track> {
+        if index >= self.context_queue.len() {
+            return None;
+        }
+        if let Some(prev) = self.current.take() {
+            self.push_history(prev);
+        }
+        for _ in 0..index {
+            if let Some(skipped) = self.context_queue.pop_front() {
+                self.push_history(skipped);
+            }
+        }
+        self.current = self.context_queue.pop_front();
+        self.current.as_ref()
+    }
+
+    /// Peek the track that will play next (for gapless pre-buffering / crossfade).
+    pub fn peek_next(&self) -> Option<&Track> {
+        if self.repeat == RepeatMode::One {
+            return self.current.as_ref();
+        }
+        if let Some(t) = self.priority_queue.front() {
+            return Some(t);
+        }
+        if let Some(t) = self.context_queue.front() {
+            return Some(t);
+        }
+        if self.repeat == RepeatMode::All {
+            return self
+                .original_context
+                .first()
+                .or_else(|| self.history.first())
+                .or(self.current.as_ref());
+        }
+        None
+    }
+
+    /// Advance to the next track. `manual` indicates user pressed Next (overrides Repeat One).
+    pub fn next_track(&mut self, manual: bool) -> Option<&Track> {
+        if !manual && self.repeat == RepeatMode::One && self.current.is_some() {
+            return self.current.as_ref();
+        }
+
+        if let Some(next) = self.priority_queue.pop_front() {
+            if let Some(prev) = self.current.take() {
+                self.push_history(prev);
+            }
+            self.current = Some(next);
+            return self.current.as_ref();
+        }
+
+        if let Some(next) = self.context_queue.pop_front() {
+            if let Some(prev) = self.current.take() {
+                self.push_history(prev);
+            }
+            self.current = Some(next);
+            return self.current.as_ref();
+        }
+
+        if self.repeat == RepeatMode::All {
+            if !self.original_context.is_empty() {
+                let mut list = self.original_context.clone();
+                if self.shuffle {
+                    let mut rng = rand::rng();
+                    list.shuffle(&mut rng);
+                }
+                if let Some(prev) = self.current.take() {
+                    self.push_history(prev);
+                }
+                let first = list.remove(0);
+                self.current = Some(first);
+                self.context_queue = VecDeque::from(list);
+                return self.current.as_ref();
+            } else if self.current.is_some() {
+                return self.current.as_ref();
+            }
+        }
+
+        None
+    }
+
+    /// Go to previous track. Returns `PrevAction::RestartCurrent` if `elapsed_ms > 3000`.
+    pub fn prev_track(&mut self, elapsed_ms: u64) -> PrevAction {
+        if elapsed_ms > 3000 && self.current.is_some() {
+            return PrevAction::RestartCurrent;
+        }
+        if let Some(prev) = self.history.pop() {
+            if let Some(cur) = self.current.take() {
+                self.context_queue.push_front(cur);
+            }
+            self.current = Some(prev);
+            PrevAction::SwitchedTrack
+        } else if self.current.is_some() {
+            PrevAction::RestartCurrent
+        } else {
+            PrevAction::Empty
+        }
+    }
+
+    /// Toggle shuffle preserving original context order for clean un-shuffling.
+    pub fn toggle_shuffle(&mut self) -> bool {
+        self.set_shuffle(!self.shuffle);
+        self.shuffle
+    }
+
+    pub fn set_shuffle(&mut self, enabled: bool) {
+        if self.shuffle == enabled {
+            return;
+        }
+        self.shuffle = enabled;
+        if enabled {
+            let mut items: Vec<Track> = self.context_queue.drain(..).collect();
+            let mut rng = rand::rng();
+            items.shuffle(&mut rng);
+            self.context_queue = VecDeque::from(items);
+        } else if !self.original_context.is_empty() {
+            if let Some(cur) = &self.current {
+                if let Some(pos) = self
+                    .original_context
+                    .iter()
+                    .position(|t| t.video_id == cur.video_id)
+                {
+                    let rest: Vec<Track> = self.original_context[pos + 1..].to_vec();
+                    self.context_queue = VecDeque::from(rest);
+                }
+            }
+        }
+    }
+
+    pub fn cycle_repeat(&mut self) -> RepeatMode {
+        self.repeat = self.repeat.cycle();
+        self.repeat
+    }
+
+    pub fn needs_radio_refill(&self) -> bool {
+        self.autoplay_radio
+            && self.current.is_some()
+            && self.priority_queue.is_empty()
+            && self.context_queue.len() <= 2
+            && self.repeat == RepeatMode::Off
+    }
+
+    fn push_history(&mut self, track: Track) {
+        self.history.push(track);
+        if self.history.len() > 100 {
+            self.history.remove(0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrevAction {
+    RestartCurrent,
+    SwitchedTrack,
+    Empty,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{LikeStatus, MusicVideoType};
+
+    fn dummy_track(id: &str) -> Track {
+        Track {
+            video_id: id.to_string(),
+            counterpart_video_id: None,
+            title: format!("Song {id}"),
+            artists: vec![],
+            album: None,
+            duration_ms: 180_000,
+            thumbnail_url: None,
+            is_explicit: false,
+            like_status: LikeStatus::Indifferent,
+            loudness_db: None,
+            video_type: MusicVideoType::AtvSong,
+            playlist_set_video_id: None,
+            offline_path: None,
+        }
+    }
+
+    #[test]
+    fn priority_queue_plays_before_context_queue() {
+        let mut q = PlaybackQueue::default();
+        q.play_context(
+            vec![dummy_track("1"), dummy_track("2"), dummy_track("3")],
+            0,
+            Some("Album".into()),
+        );
+        assert_eq!(q.current.as_ref().unwrap().video_id, "1");
+
+        q.add_to_queue(dummy_track("P1"));
+        q.add_to_queue(dummy_track("P2"));
+        q.play_next(dummy_track("P0"));
+
+        assert_eq!(q.next_track(false).unwrap().video_id, "P0");
+        assert_eq!(q.next_track(false).unwrap().video_id, "P1");
+        assert_eq!(q.next_track(false).unwrap().video_id, "P2");
+        assert_eq!(q.next_track(false).unwrap().video_id, "2");
+        assert_eq!(q.next_track(false).unwrap().video_id, "3");
+        assert!(q.next_track(false).is_none());
+    }
+
+    #[test]
+    fn prev_track_restarts_after_3s_and_switches_before() {
+        let mut q = PlaybackQueue::default();
+        q.play_context(vec![dummy_track("A"), dummy_track("B")], 0, None);
+        q.next_track(false);
+        assert_eq!(q.current.as_ref().unwrap().video_id, "B");
+
+        assert_eq!(q.prev_track(5000), PrevAction::RestartCurrent);
+        assert_eq!(q.current.as_ref().unwrap().video_id, "B");
+
+        assert_eq!(q.prev_track(1000), PrevAction::SwitchedTrack);
+        assert_eq!(q.current.as_ref().unwrap().video_id, "A");
+    }
+
+    #[test]
+    fn unshuffle_restores_original_order() {
+        let mut q = PlaybackQueue::default();
+        let list: Vec<Track> = (1..=8).map(|i| dummy_track(&i.to_string())).collect();
+        q.play_context(list, 1, None); // current = "2"
+        q.set_shuffle(true);
+        q.set_shuffle(false);
+        let ids: Vec<&str> = q
+            .context_queue
+            .iter()
+            .map(|t| t.video_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["3", "4", "5", "6", "7", "8"]);
+    }
+
+    #[test]
+    fn repeat_one_and_repeat_all() {
+        let mut q = PlaybackQueue::default();
+        q.play_context(vec![dummy_track("1"), dummy_track("2")], 0, None);
+        q.repeat = RepeatMode::One;
+        assert_eq!(q.next_track(false).unwrap().video_id, "1");
+        // Manual next skips past repeat-one
+        assert_eq!(q.next_track(true).unwrap().video_id, "2");
+
+        q.repeat = RepeatMode::All;
+        assert_eq!(q.next_track(false).unwrap().video_id, "1");
+    }
+}
