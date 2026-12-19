@@ -388,7 +388,7 @@ pub fn view<'a>(app: &'a App, feed: &'a HomeFeed, loading: bool) -> Element<'a, 
             for card in section.cards.iter().take(18) {
                 card_row = card_row.push(media_card_view(app, card));
             }
-            sec_col = sec_col.push(
+            sec_col = sec_col.push(crate::widgets::smooth_h(
                 scrollable(container(card_row).padding(Padding {
                     top: 0.0,
                     right: 4.0,
@@ -399,7 +399,7 @@ pub fn view<'a>(app: &'a App, feed: &'a HomeFeed, loading: bool) -> Element<'a, 
                 .direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::new().width(4).scroller_width(4),
                 )),
-            );
+            ));
         }
 
         body = body.push(sec_col);
@@ -435,17 +435,18 @@ pub fn view<'a>(app: &'a App, feed: &'a HomeFeed, loading: bool) -> Element<'a, 
 
     body = body.push(space::vertical().height(16));
 
-    scrollable(column![hero, body].spacing(8))
-        .style(theme::subtle_scrollable_style)
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new()
-                .width(6)
-                .scroller_width(6)
-                .margin(4),
-        ))
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .into()
+    crate::widgets::smooth_v(
+        scrollable(column![hero, body].spacing(8))
+            .style(theme::subtle_scrollable_style)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6)
+                    .margin(4),
+            ))
+            .height(Length::Fill)
+            .width(Length::Fill),
+    )
 }
 
 fn category_card<'a>(

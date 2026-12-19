@@ -446,7 +446,7 @@ impl App {
             iced::event::listen_with(handle_global_event),
         ];
         if needs_60fps {
-            subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Message::AnimTick));
+            subs.push(window::frames().map(|_| Message::AnimTick));
         }
         Subscription::batch(subs)
     }
@@ -3099,8 +3099,12 @@ impl App {
 
         let target_y = self.estimate_lyric_center_y(lyrics, active_idx, full_lyrics);
         let immediate = was_reset && !self.settings.animations_enabled;
-        self.anim
-            .set_lyrics_target(target_y, immediate, self.settings.animations_enabled);
+        self.anim.set_lyrics_target_for_line(
+            Some(active_idx),
+            target_y,
+            immediate,
+            self.settings.animations_enabled,
+        );
 
         if immediate {
             let id = if np_lyrics {

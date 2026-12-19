@@ -426,17 +426,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .spacing(16)
         .padding([12, 24]);
 
-    scrollable(column![hero, body, space::vertical().height(16)].spacing(6))
-        .style(theme::subtle_scrollable_style)
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new()
-                .width(6)
-                .scroller_width(6)
-                .margin(4),
-        ))
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .into()
+    crate::widgets::smooth_v(
+        scrollable(column![hero, body, space::vertical().height(16)].spacing(6))
+            .style(theme::subtle_scrollable_style)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6)
+                    .margin(4),
+            ))
+            .height(Length::Fill)
+            .width(Length::Fill),
+    )
 }
 
 /// Renders a crisp 2x2 mosaic cover collage from 4 album artwork handles.

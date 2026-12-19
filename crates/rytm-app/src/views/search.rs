@@ -150,7 +150,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             for card in &res.albums {
                 r = r.push(media_card_view(app, card));
             }
-            content = content.push(
+            content = content.push(crate::widgets::smooth_h(
                 scrollable(container(r).padding(iced::Padding {
                     top: 0.0,
                     right: 0.0,
@@ -161,7 +161,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::new().width(4).scroller_width(4),
                 )),
-            );
+            ));
         }
 
         if matches!(app.search_tab, SearchTab::All | SearchTab::Artists) && !res.artists.is_empty()
@@ -176,7 +176,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             for card in &res.artists {
                 r = r.push(media_card_view(app, card));
             }
-            content = content.push(
+            content = content.push(crate::widgets::smooth_h(
                 scrollable(container(r).padding(iced::Padding {
                     top: 0.0,
                     right: 0.0,
@@ -187,7 +187,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::new().width(4).scroller_width(4),
                 )),
-            );
+            ));
         }
 
         if matches!(app.search_tab, SearchTab::All | SearchTab::Playlists)
@@ -203,7 +203,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             for card in &res.playlists {
                 r = r.push(media_card_view(app, card));
             }
-            content = content.push(
+            content = content.push(crate::widgets::smooth_h(
                 scrollable(container(r).padding(iced::Padding {
                     top: 0.0,
                     right: 0.0,
@@ -214,7 +214,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::new().width(4).scroller_width(4),
                 )),
-            );
+            ));
         }
     } else {
         content = content.push(
@@ -232,15 +232,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
     }
 
-    scrollable(content)
-        .style(theme::subtle_scrollable_style)
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new()
-                .width(6)
-                .scroller_width(6)
-                .margin(4),
-        ))
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .into()
+    crate::widgets::smooth_v(
+        scrollable(content)
+            .style(theme::subtle_scrollable_style)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6)
+                    .margin(4),
+            ))
+            .height(Length::Fill)
+            .width(Length::Fill),
+    )
 }

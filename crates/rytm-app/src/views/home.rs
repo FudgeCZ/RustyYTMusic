@@ -86,7 +86,7 @@ pub fn view<'a>(
                     .padding([6, 15]),
             );
         }
-        header_col = header_col.push(
+        header_col = header_col.push(crate::widgets::smooth_h(
             scrollable(container(chips).padding(Padding {
                 top: 0.0,
                 right: 0.0,
@@ -97,7 +97,7 @@ pub fn view<'a>(
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new().width(3).scroller_width(3),
             )),
-        );
+        ));
     }
 
     // ---- Compact Spotify-style 2x3 Quick Jump Grid inside the hero ----
@@ -282,7 +282,7 @@ pub fn view<'a>(
             for card in section.cards.iter().take(15) {
                 card_row = card_row.push(media_card_view(app, card));
             }
-            sec_col = sec_col.push(
+            sec_col = sec_col.push(crate::widgets::smooth_h(
                 scrollable(container(card_row).padding(Padding {
                     top: 0.0,
                     right: 4.0,
@@ -293,7 +293,7 @@ pub fn view<'a>(
                 .direction(scrollable::Direction::Horizontal(
                     scrollable::Scrollbar::new().width(4).scroller_width(4),
                 )),
-            );
+            ));
         }
 
         sections_col = sections_col.push(sec_col);
@@ -301,17 +301,18 @@ pub fn view<'a>(
 
     sections_col = sections_col.push(space::vertical().height(16));
 
-    scrollable(column![hero, sections_col].spacing(8))
-        .style(theme::subtle_scrollable_style)
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new()
-                .width(6)
-                .scroller_width(6)
-                .margin(4),
-        ))
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .into()
+    crate::widgets::smooth_v(
+        scrollable(column![hero, sections_col].spacing(8))
+            .style(theme::subtle_scrollable_style)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6)
+                    .margin(4),
+            ))
+            .height(Length::Fill)
+            .width(Length::Fill),
+    )
 }
 
 fn build_quick_jump_tiles<'a>(

@@ -127,10 +127,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
             column![
                 container(plus_btn).width(Length::Fill).align_x(Alignment::Center),
                 rule::horizontal(1).style(theme::hairline_rule_style),
-                scrollable(rail_pls)
-                    .style(theme::subtle_scrollable_style)
-                    .height(Length::Fill)
-                    .width(Length::Fill),
+                crate::widgets::smooth_v(
+                    scrollable(rail_pls)
+                        .style(theme::subtle_scrollable_style)
+                        .height(Length::Fill)
+                        .width(Length::Fill),
+                ),
             ]
             .spacing(8)
             .align_x(Alignment::Center),
@@ -504,15 +506,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
             column![
                 header,
                 rule::horizontal(1).style(theme::hairline_rule_style),
-                scrollable(pl_list)
-                    .style(theme::subtle_scrollable_style)
-                    .direction(scrollable::Direction::Vertical(
-                        scrollable::Scrollbar::new()
-                            .width(4)
-                            .scroller_width(4)
-                            .margin(2),
-                    ))
-                    .height(Length::Fill),
+                crate::widgets::smooth_v(
+                    scrollable(pl_list)
+                        .style(theme::subtle_scrollable_style)
+                        .direction(scrollable::Direction::Vertical(
+                            scrollable::Scrollbar::new()
+                                .width(4)
+                                .scroller_width(4)
+                                .margin(2),
+                        ))
+                        .height(Length::Fill),
+                ),
                 account_footer,
             ]
             .spacing(8),

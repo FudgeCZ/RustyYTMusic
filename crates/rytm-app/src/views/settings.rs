@@ -166,14 +166,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
             t.appearance,
             column![
                 text("Theme Preset").size(12).font(theme::font_semibold()).color(TEXT_SECONDARY),
-                scrollable(theme_row)
-                    .style(theme::subtle_scrollable_style)
-                    .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                crate::widgets::smooth_h(
+                    scrollable(theme_row)
+                        .style(theme::subtle_scrollable_style)
+                        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                ),
                 rule::horizontal(1).style(theme::hairline_rule_style),
                 text("Accent Color").size(12).font(theme::font_semibold()).color(TEXT_SECONDARY),
-                scrollable(swatch_row)
-                    .style(theme::subtle_scrollable_style)
-                    .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                crate::widgets::smooth_h(
+                    scrollable(swatch_row)
+                        .style(theme::subtle_scrollable_style)
+                        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                ),
                 row![
                     text("Custom Hex (#RRGGBB)").size(13).color(TEXT_SECONDARY),
                     space::horizontal(),
@@ -388,9 +392,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 setting_toggle(pal.accent, "Auto-managed yt-dlp Fallback (fixes HTTP 403 PO-token gates)", s.yt_dlp_fallback, Message::ToggleYtDlpFallback),
                 rule::horizontal(1).style(theme::hairline_rule_style),
                 setting_toggle(pal.accent, "5-Band Equalizer", s.eq.enabled, Message::ToggleEq),
-                scrollable(preset_row)
-                    .style(theme::subtle_scrollable_style)
-                    .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                crate::widgets::smooth_h(
+                    scrollable(preset_row)
+                        .style(theme::subtle_scrollable_style)
+                        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                ),
                 eq_bands,
             ]
             .spacing(12),
@@ -666,10 +672,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .padding([22, 16])
             .height(Length::Fill),
         rule::vertical(1).style(theme::hairline_rule_style),
-        scrollable(container(body).padding([22, 26]).width(Length::Fill))
-            .style(theme::subtle_scrollable_style)
-            .height(Length::Fill)
-            .width(Length::Fill),
+        crate::widgets::smooth_v(
+            scrollable(container(body).padding([22, 26]).width(Length::Fill))
+                .style(theme::subtle_scrollable_style)
+                .height(Length::Fill)
+                .width(Length::Fill),
+        ),
     ]
     .height(Length::Fill)
     .width(Length::Fill)

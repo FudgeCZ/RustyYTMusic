@@ -150,7 +150,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         for c in &artist.albums {
             r = r.push(media_card_view(app, c));
         }
-        body = body.push(
+        body = body.push(crate::widgets::smooth_h(
             scrollable(container(r).padding(iced::Padding {
                 top: 0.0,
                 right: 0.0,
@@ -161,7 +161,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new().width(4).scroller_width(4),
             )),
-        );
+        ));
     }
 
     if !artist.singles.is_empty() {
@@ -175,7 +175,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         for c in &artist.singles {
             r = r.push(media_card_view(app, c));
         }
-        body = body.push(
+        body = body.push(crate::widgets::smooth_h(
             scrollable(container(r).padding(iced::Padding {
                 top: 0.0,
                 right: 0.0,
@@ -186,7 +186,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new().width(4).scroller_width(4),
             )),
-        );
+        ));
     }
 
     if !artist.related_artists.is_empty() {
@@ -200,7 +200,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         for c in &artist.related_artists {
             r = r.push(media_card_view(app, c));
         }
-        body = body.push(
+        body = body.push(crate::widgets::smooth_h(
             scrollable(container(r).padding(iced::Padding {
                 top: 0.0,
                 right: 0.0,
@@ -211,18 +211,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::new().width(4).scroller_width(4),
             )),
-        );
+        ));
     }
 
-    scrollable(column![hero, body, space::vertical().height(16)].spacing(6))
-        .style(theme::subtle_scrollable_style)
-        .direction(scrollable::Direction::Vertical(
-            scrollable::Scrollbar::new()
-                .width(6)
-                .scroller_width(6)
-                .margin(4),
-        ))
-        .height(Length::Fill)
-        .width(Length::Fill)
-        .into()
+    crate::widgets::smooth_v(
+        scrollable(column![hero, body, space::vertical().height(16)].spacing(6))
+            .style(theme::subtle_scrollable_style)
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new()
+                    .width(6)
+                    .scroller_width(6)
+                    .margin(4),
+            ))
+            .height(Length::Fill)
+            .width(Length::Fill),
+    )
 }

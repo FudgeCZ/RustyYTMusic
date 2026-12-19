@@ -174,7 +174,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let m3_pc = pal.m3.primary_container;
     let m3_on_pc = pal.m3.on_primary_container;
     let m3_sc = pal.m3.secondary_container;
-    let line_ease = app.anim.lyrics_line_ease.clamp(0.0, 1.0);
+    let line_ease = app.anim.eased_lyric_transition();
+    let prev_active = app.anim.prev_active_lyric_idx;
     let half_vp = (app.lyrics_viewport_h * 0.5).max(200.0);
 
     let mut lines_col = column![]
@@ -190,20 +191,31 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
         for (i, line) in lyrics.lines.iter().enumerate() {
             let is_active = active_idx == Some(i);
+            let is_leaving = prev_active == Some(i) && !is_active && line_ease < 0.995;
+            let active_strength = if is_active {
+                line_ease
+            } else if is_leaving {
+                1.0 - line_ease
+            } else {
+                0.0
+            };
             let is_past = active_idx.map(|a| i < a).unwrap_or(false);
             let dist = active_idx.map(|a| (i as isize - a as isize).unsigned_abs()).unwrap_or(99);
 
+            let base_alpha = if !lyrics.is_synced {
+                0.90
+            } else if dist == 1 {
+                if is_past { (dim_alpha + 0.14).min(0.72) } else { 0.76 }
+            } else if dist == 2 {
+                if is_past { dim_alpha } else { 0.56 }
+            } else {
+                if is_past { (dim_alpha * 0.75).max(0.22) } else { 0.38 }
+            };
             let color = if !lyrics.is_synced {
                 Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, 0.90)
-            } else if is_active {
-                let a = 0.78 + 0.22 * line_ease;
-                Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, a)
-            } else if dist == 1 {
-                Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, if is_past { (dim_alpha + 0.14).min(0.72) } else { 0.76 })
-            } else if dist == 2 {
-                Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, if is_past { dim_alpha } else { 0.56 })
             } else {
-                Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, if is_past { (dim_alpha * 0.75).max(0.22) } else { 0.38 })
+                let a = base_alpha + (1.0 - base_alpha) * active_strength;
+                Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, a.clamp(0.20, 1.0))
             };
 
             let label_str = if app.settings.lyrics_show_timestamps && lyrics.is_synced {
@@ -233,12 +245,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 )
                 .on_press(Message::SeekMs(line.start_ms))
                 .style(move |_, status| {
-                    let bg = if is_active {
+                    let bg = if active_strength > 0.01 {
                         Some(Background::Color(Color::from_rgba(
                             m3_pc.r,
                             m3_pc.g,
                             m3_pc.b,
-                            0.36 + 0.24 * line_ease,
+                            0.60 * active_strength,
                         )))
                     } else if matches!(status, button::Status::Hovered) {
                         Some(Background::Color(Color::from_rgba(
@@ -251,21 +263,21 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         background: bg,
                         text_color: color,
                         border: Border {
-                            color: if is_active {
-                                Color::from_rgba(m3_prim.r, m3_prim.g, m3_prim.b, 0.26 * line_ease)
+                            color: if active_strength > 0.01 {
+                                Color::from_rgba(m3_prim.r, m3_prim.g, m3_prim.b, 0.28 * active_strength)
                             } else {
                                 Color::TRANSPARENT
                             },
-                            width: if is_active { 1.0 } else { 0.0 },
+                            width: if active_strength > 0.01 { 1.0 } else { 0.0 },
                             radius: Radius::from(16.0),
                         },
-                        shadow: if is_active {
+                        shadow: if active_strength > 0.01 {
                             Shadow {
                                 color: Color::from_rgba(
                                     m3_prim.r,
                                     m3_prim.g,
                                     m3_prim.b,
-                                    0.24 * line_ease,
+                                    0.26 * active_strength,
                                 ),
                                 offset: Vector::ZERO,
                                 blur_radius: 16.0,
@@ -311,21 +323,23 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let foreground = container(
         column![
             container(top_bar).padding([18, 28]),
-            scrollable(
-                container(lines_col)
-                    .width(Length::Fill)
-                    .align_x(Alignment::Center),
-            )
-            .id(crate::app::full_lyrics_scroll_id())
-            .on_scroll(|vp| Message::LyricsViewportChanged {
-                height: vp.bounds().height,
-                width: vp.bounds().width,
-                content_height: vp.content_bounds().height,
-                scroll_y: vp.absolute_offset().y,
-            })
-            .style(theme::subtle_scrollable_style)
-            .height(Length::Fill)
-            .width(Length::Fill),
+            crate::widgets::smooth_v(
+                scrollable(
+                    container(lines_col)
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center),
+                )
+                .id(crate::app::full_lyrics_scroll_id())
+                .on_scroll(|vp| Message::LyricsViewportChanged {
+                    height: vp.bounds().height,
+                    width: vp.bounds().width,
+                    content_height: vp.content_bounds().height,
+                    scroll_y: vp.absolute_offset().y,
+                })
+                .style(theme::subtle_scrollable_style)
+                .height(Length::Fill)
+                .width(Length::Fill),
+            ),
         ]
         .spacing(4),
     )
