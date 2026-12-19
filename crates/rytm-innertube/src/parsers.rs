@@ -417,6 +417,36 @@ pub fn parse_home(doc: &Value) -> HomeFeed {
         }
     }
 
+    // 1b. Explore / Moods & Genres navigation button tiles (with real stripe colors!)
+    let mut nav_buttons = Vec::new();
+    walk_key(doc, "musicNavigationButtonRenderer", &mut nav_buttons);
+    let mut seen_mood_btns = std::collections::HashSet::new();
+    for btn in nav_buttons {
+        let title = join_runs(btn.get("buttonText"));
+        if title.is_empty() || !seen_mood_btns.insert(title.clone()) {
+            continue;
+        }
+        if let Some(be) = btn.pointer("/clickCommand/browseEndpoint") {
+            let browse_id = be
+                .get("browseId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("FEmusic_moods_and_genres_category")
+                .to_string();
+            let params = be.get("params").and_then(|v| v.as_str()).map(String::from);
+            let stripe_color = btn
+                .pointer("/solid/leftStripeColor")
+                .and_then(|v| v.as_u64())
+                .map(|c| c as u32)
+                .unwrap_or(0xFF_6C_5C_E7);
+            feed.mood_buttons.push(rytm_core::MoodButton {
+                title,
+                browse_id,
+                params,
+                stripe_color,
+            });
+        }
+    }
+
     // 2. Carousel shelves
     let mut shelves = Vec::new();
     walk_key(doc, "musicCarouselShelfRenderer", &mut shelves);
@@ -487,6 +517,36 @@ pub fn parse_home(doc: &Value) -> HomeFeed {
                 is_quick_picks: true,
                 tracks,
                 cards: vec![],
+            });
+        }
+    }
+
+    // Also include gridRenderer card collections (used by New Releases & Moods/Genres category pages)
+    let mut grids = Vec::new();
+    walk_key(doc, "gridRenderer", &mut grids);
+    for grid in grids {
+        let title = join_runs(grid.pointer("/header/gridHeaderRenderer/title"));
+        let mut cards = Vec::new();
+        if let Some(items) = grid.get("items").and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(r) = item.get("musicTwoRowItemRenderer") {
+                    if let Some(c) = parse_two_row_card(r) {
+                        cards.push(c);
+                    }
+                }
+            }
+        }
+        if !cards.is_empty() {
+            feed.sections.push(HomeSection {
+                title: if title.is_empty() {
+                    "Featured".to_string()
+                } else {
+                    title
+                },
+                subtitle: None,
+                is_quick_picks: false,
+                tracks: vec![],
+                cards,
             });
         }
     }

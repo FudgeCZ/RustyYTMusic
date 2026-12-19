@@ -126,6 +126,12 @@ pub enum Message {
     SearchLoaded(Result<SearchResults, String>),
     HomeLoaded(Result<HomeFeed, String>),
     ExploreLoaded(Result<HomeFeed, String>),
+    ExploreCategorySelected {
+        browse_id: String,
+        params: Option<String>,
+        title: String,
+    },
+    ExploreReset,
     MoodChipSelected(Option<String>),
 
     // Detail Pages
@@ -214,6 +220,13 @@ pub enum Message {
     ArtworkLoaded {
         url: String,
         bytes: Vec<u8>,
+        dominant_color: Option<iced::Color>,
+    },
+    BlurredBackdropReady {
+        url: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
     },
 
     // Likes, Playlists & Offline Downloads

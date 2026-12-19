@@ -79,6 +79,7 @@ pub struct App {
     pub selected_mood_params: Option<String>,
     pub explore_feed: HomeFeed,
     pub explore_loading: bool,
+    pub explore_category_title: Option<String>,
     pub search_query: String,
     pub search_suggestions: Vec<String>,
     pub search_results: Option<SearchResults>,
@@ -196,7 +197,7 @@ impl App {
             ..Default::default()
         });
 
-        let app = Self {
+        let mut app = Self {
             paths,
             db,
             settings,
@@ -232,6 +233,7 @@ impl App {
             selected_mood_params: None,
             explore_feed: HomeFeed::default(),
             explore_loading: false,
+            explore_category_title: None,
             search_query: String::new(),
             search_suggestions: Vec::new(),
             search_results: None,
@@ -303,6 +305,16 @@ impl App {
             tasks.push(Self::fetch_account_task(client.clone()));
             tasks.push(Self::fetch_library_playlists_task(client.clone()));
             tasks.push(Self::fetch_liked_songs_task(client));
+        }
+
+        if !app.play_history.is_empty() {
+            let hist_urls: Vec<String> = app
+                .play_history
+                .iter()
+                .filter_map(|t| t.thumbnail_url.clone())
+                .take(12)
+                .collect();
+            tasks.push(app.enqueue_artwork_downloads(hist_urls));
         }
 
         if app.self_test.is_none() {
@@ -419,7 +431,8 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let has_live_peaks = self.spectrum_peaks.iter().any(|&p| p > 0.008);
-        let has_shimmer = self.route == Route::Home && !self.home_feed.sections.is_empty() && !self.art_inflight.is_empty();
+        let has_shimmer = (self.route == Route::Home || self.route == Route::Explore)
+            && !self.art_inflight.is_empty();
         let needs_60fps = self.settings.animations_enabled
             && (self.anim.is_transitioning()
                 || has_live_peaks
@@ -834,6 +847,31 @@ impl App {
                         Task::none()
                     }
                 }
+            }
+            Message::ExploreCategorySelected {
+                browse_id,
+                params,
+                title,
+            } => {
+                self.explore_category_title = Some(title);
+                self.explore_loading = true;
+                self.explore_feed = HomeFeed::default();
+                let client = self.client.clone();
+                Task::perform(
+                    async move {
+                        client
+                            .get_browse_feed(&browse_id, params.as_deref())
+                            .await
+                            .map_err(|e| e.to_string())
+                    },
+                    Message::ExploreLoaded,
+                )
+            }
+            Message::ExploreReset => {
+                self.explore_category_title = None;
+                self.explore_loading = true;
+                self.explore_feed = HomeFeed::default();
+                Self::fetch_explore_task(self.client.clone())
             }
             Message::MoodChipSelected(params) => {
                 self.selected_mood_params = params.clone();
@@ -1423,43 +1461,55 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ArtworkLoaded { url, bytes } => {
+            Message::ArtworkLoaded {
+                url,
+                bytes,
+                dominant_color,
+            } => {
                 self.art_inflight.remove(&url);
+                let mut follow = Task::none();
                 if !bytes.is_empty() {
-                    if let Some(col) = extract_dominant_color(&bytes) {
-                        self.art_colors.insert(url.clone(), col);
-                        if self
-                            .queue
-                            .current
-                            .as_ref()
-                            .and_then(|t| t.thumbnail_url.as_deref())
-                            == Some(url.as_str())
-                        {
-                            self.anim.ambient_target = col;
-                            self.last_anim_instant = Instant::now();
-                            if !self.settings.ambient_color_crossfade || !self.settings.animations_enabled {
-                                self.anim.ambient_color = col;
-                            }
-                        }
-                    }
-                    if let Some((w, h, rgba)) = theme::generate_blurred_backdrop(&bytes) {
-                        self.art_blurred
-                            .insert(url.clone(), image::Handle::from_rgba(w, h, rgba));
-                    }
-                    let handle = image::Handle::from_bytes(bytes.clone());
-                    self.art_cache.insert(url.clone(), handle);
-                    self.art_bytes.insert(url.clone(), bytes);
-
-                    if self
+                    let is_current = self
                         .queue
                         .current
                         .as_ref()
                         .and_then(|t| t.thumbnail_url.as_deref())
-                        == Some(url.as_str())
-                    {
+                        == Some(url.as_str());
+
+                    if let Some(col) = dominant_color {
+                        self.art_colors.insert(url.clone(), col);
+                        if is_current {
+                            self.anim.ambient_target = col;
+                            self.last_anim_instant = Instant::now();
+                            if !self.settings.ambient_color_crossfade
+                                || !self.settings.animations_enabled
+                            {
+                                self.anim.ambient_color = col;
+                            }
+                        }
+                    }
+
+                    let handle = image::Handle::from_bytes(bytes.clone());
+                    self.art_cache.insert(url.clone(), handle);
+                    self.art_bytes.insert(url.clone(), bytes.clone());
+
+                    if is_current {
                         self.push_smtc_metadata();
+                        if !self.art_blurred.contains_key(&url) {
+                            follow = Self::blur_backdrop_task(url, bytes);
+                        }
                     }
                 }
+                follow
+            }
+            Message::BlurredBackdropReady {
+                url,
+                width,
+                height,
+                rgba,
+            } => {
+                self.art_blurred
+                    .insert(url, image::Handle::from_rgba(width, height, rgba));
                 Task::none()
             }
 
@@ -2129,9 +2179,7 @@ impl App {
         let s = crate::i18n::tr(self.settings.language);
         let main_view: Element<'_, Message> = match &self.route {
             Route::Home => views::home::view(self, &self.home_feed, s.home, self.home_loading),
-            Route::Explore => {
-                views::home::view(self, &self.explore_feed, s.explore, self.explore_loading)
-            }
+            Route::Explore => views::explore::view(self, &self.explore_feed, self.explore_loading),
             Route::Search => views::search::view(self),
             Route::Library => views::library::view(self),
             Route::Playlist(_) => views::playlist::view(self),
@@ -2384,8 +2432,13 @@ impl App {
             ));
         }
 
-        // Ensure current track artwork is downloaded + smart prefetch next 2 tracks
+        // Ensure current track artwork is downloaded + lazy blur backdrop + smart prefetch next 2 tracks
         if let Some(url) = &track.thumbnail_url {
+            if !self.art_blurred.contains_key(url) {
+                if let Some(bytes) = self.art_bytes.get(url).cloned() {
+                    tasks.push(Self::blur_backdrop_task(url.clone(), bytes));
+                }
+            }
             tasks.push(self.enqueue_artwork_downloads(vec![url.clone()]));
         }
         tasks.push(self.prefetch_upcoming_tracks());
@@ -2841,8 +2894,31 @@ impl App {
         }
     }
 
+    fn blur_backdrop_task(url: String, bytes: Vec<u8>) -> Task<Message> {
+        Task::perform(
+            async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    theme::generate_blurred_backdrop(&bytes)
+                })
+                .await
+                .ok()
+                .flatten();
+                res.map(|(width, height, rgba)| Message::BlurredBackdropReady {
+                    url,
+                    width,
+                    height,
+                    rgba,
+                })
+            },
+            |opt| opt.unwrap_or(Message::Tick),
+        )
+    }
+
     fn enqueue_artwork_downloads(&mut self, urls: Vec<String>) -> Task<Message> {
         let mut tasks = Vec::new();
+        let art_dir = self.paths.thumb_cache_dir.clone();
+        let _ = std::fs::create_dir_all(&art_dir);
+
         for url in urls.into_iter().take(120) {
             if url.is_empty()
                 || self.art_cache.contains_key(&url)
@@ -2853,23 +2929,64 @@ impl App {
             self.art_inflight.insert(url.clone());
             let http = self.client.http().clone();
             let hd_url = rytm_innertube::parsers::upgrade_thumbnail_url(&url);
+            let cache_path = {
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(url.as_bytes());
+                let digest = hex::encode(h.finalize());
+                art_dir.join(format!("{}.img", &digest[..16]))
+            };
+
             tasks.push(Task::perform(
                 async move {
-                    let mut data = match http.get(&hd_url).send().await {
-                        Ok(r) if r.status().is_success() => {
-                            r.bytes().await.map(|b| b.to_vec()).unwrap_or_default()
-                        }
-                        _ => Vec::new(),
-                    };
-                    if data.is_empty() && hd_url != url {
-                        data = match http.get(&url).send().await {
+                    // 1. Check fast local disk artwork cache first (0ms network!)
+                    let mut data = std::fs::read(&cache_path).unwrap_or_default();
+                    if data.is_empty() {
+                        // Prefer crisp w544-h544 for fast parallel card loading; fall back to hd/raw URL.
+                        let fast_url = hd_url.replace("w1200-h1200", "w544-h544");
+                        data = match http.get(&fast_url).send().await {
                             Ok(r) if r.status().is_success() => {
                                 r.bytes().await.map(|b| b.to_vec()).unwrap_or_default()
                             }
                             _ => Vec::new(),
                         };
+                        if data.is_empty() && fast_url != hd_url {
+                            data = match http.get(&hd_url).send().await {
+                                Ok(r) if r.status().is_success() => {
+                                    r.bytes().await.map(|b| b.to_vec()).unwrap_or_default()
+                                }
+                                _ => Vec::new(),
+                            };
+                        }
+                        if data.is_empty() && hd_url != url {
+                            data = match http.get(&url).send().await {
+                                Ok(r) if r.status().is_success() => {
+                                    r.bytes().await.map(|b| b.to_vec()).unwrap_or_default()
+                                }
+                                _ => Vec::new(),
+                            };
+                        }
+                        if !data.is_empty() {
+                            let _ = std::fs::write(&cache_path, &data);
+                        }
                     }
-                    Message::ArtworkLoaded { url, bytes: data }
+
+                    // 2. Extract dominant album color off the UI thread!
+                    let dominant_color = if !data.is_empty() {
+                        let copy = data.clone();
+                        tokio::task::spawn_blocking(move || extract_dominant_color(&copy))
+                            .await
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+
+                    Message::ArtworkLoaded {
+                        url,
+                        bytes: data,
+                        dominant_color,
+                    }
                 },
                 |m| m,
             ));

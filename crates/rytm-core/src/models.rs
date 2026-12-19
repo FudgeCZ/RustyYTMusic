@@ -130,9 +130,20 @@ pub struct HomeSection {
     pub cards: Vec<MediaCard>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoodButton {
+    pub title: String,
+    pub browse_id: String,
+    pub params: Option<String>,
+    #[serde(default)]
+    pub stripe_color: u32,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HomeFeed {
     pub mood_chips: Vec<MoodChip>,
+    #[serde(default)]
+    pub mood_buttons: Vec<MoodButton>,
     pub sections: Vec<HomeSection>,
     pub continuation: Option<String>,
 }

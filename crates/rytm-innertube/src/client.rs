@@ -266,13 +266,16 @@ impl InnertubeClient {
     }
 
     pub async fn get_explore(&self) -> Result<HomeFeed> {
+        self.get_browse_feed("FEmusic_explore", None).await
+    }
+
+    pub async fn get_browse_feed(&self, browse_id: &str, params: Option<&str>) -> Result<HomeFeed> {
+        let mut body = json!({ "browseId": browse_id });
+        if let Some(p) = params {
+            body["params"] = json!(p);
+        }
         let doc = self
-            .post(
-                "browse",
-                ClientProfile::WebRemix,
-                json!({ "browseId": "FEmusic_explore" }),
-                true,
-            )
+            .post("browse", ClientProfile::WebRemix, body, true)
             .await?;
         Ok(parsers::parse_home(&doc))
     }
