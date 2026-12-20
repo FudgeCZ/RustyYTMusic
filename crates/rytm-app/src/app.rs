@@ -466,27 +466,45 @@ impl App {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
-        let has_live_peaks = self.spectrum_peaks.iter().any(|&p| p > 0.008);
+        let is_playing = self.playback_state == PlaybackState::Playing;
+        let has_live_peaks =
+            self.spectrum_peaks.iter().any(|&p| p > 0.008) || self.anim.bass_energy > 0.008;
         let has_shimmer = (self.route == Route::Home || self.route == Route::Explore)
             && !self.art_inflight.is_empty();
-        let needs_60fps = self.settings.animations_enabled
-            && (self.anim.is_transitioning()
-                || has_live_peaks
+        let has_live_visuals = self.zen_mode
+            || self.now_playing_open
+            || self.mini_window_id.is_some()
+            || self.settings.visualizer_show_in_player_bar;
+
+        // Native VSync (`window::frames()`) ONLY during active slide/spring/color transitions.
+        let needs_vsync = self.settings.animations_enabled && self.anim.is_transitioning();
+        // Steady-state audio visualizer, mesh drift & shimmer run at a crisp 30 fps (never 144/240 Hz!)
+        // and drop to 0 fps when paused/stopped or when no live visual surface is visible.
+        let needs_live_30fps = self.settings.animations_enabled
+            && !needs_vsync
+            && (has_live_peaks
                 || has_shimmer
-                || (self.zen_mode && (self.settings.mesh_backdrop_enabled || self.settings.visualizer_bars_enabled))
-                || (self.now_playing_open
-                    && (self.settings.mesh_backdrop_enabled
-                        || (self.playback_state == PlaybackState::Playing
-                            && (self.settings.album_art_breathing
-                                || self.settings.visualizer_bars_enabled
-                                || self.settings.bass_reactive_glow_enabled)))));
+                || (is_playing
+                    && has_live_visuals
+                    && (self.settings.visualizer_bars_enabled
+                        || self.settings.bass_reactive_glow_enabled
+                        || self.settings.mesh_backdrop_enabled
+                        || self.settings.album_art_breathing)));
+
+        let tick_ms = if is_playing || self.self_test.is_some() {
+            100
+        } else {
+            250
+        };
         let mut subs = vec![
-            iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
+            iced::time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick),
             window::close_events().map(Message::WindowClosed),
             iced::event::listen_with(handle_global_event),
         ];
-        if needs_60fps {
+        if needs_vsync {
             subs.push(window::frames().map(|_| Message::AnimTick));
+        } else if needs_live_30fps {
+            subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::AnimTick));
         }
         Subscription::batch(subs)
     }

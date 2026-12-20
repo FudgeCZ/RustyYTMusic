@@ -179,7 +179,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .width(Length::Fill)
                 .height(Length::Fixed(248.0))
                 .content_fit(ContentFit::Cover),
-            MeshBackdrop::new(artist_accent, app.anim.mesh_phase, 0.45, 0.0).view(),
+            MeshBackdrop::new(artist_accent, 0.0, 0.45, 0.0).view(),
             container(space::horizontal())
                 .width(Length::Fill)
                 .height(Length::Fixed(248.0))

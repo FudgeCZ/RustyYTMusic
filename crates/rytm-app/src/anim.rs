@@ -208,6 +208,9 @@ impl AnimState {
             1.0 - (-6.8 * dt).exp()
         };
         self.bass_energy = (self.bass_energy + (target - self.bass_energy) * k).clamp(0.0, 1.0);
+        if target == 0.0 && self.bass_energy < 0.004 {
+            self.bass_energy = 0.0;
+        }
     }
 
     /// Gentle cubic ease-out value for transitions.
