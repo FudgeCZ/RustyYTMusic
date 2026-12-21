@@ -644,17 +644,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .into()
     };
 
-    if top_offset > 0.5 {
-        column![
-            space::vertical().height(Length::Fixed(top_offset)),
-            sheet_content,
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-    } else {
-        sheet_content
-    }
+    // `top_offset` is already applied inside `foreground`; return `sheet_content` directly
+    // to avoid double-sliding and widget-tree identity swaps.
+    sheet_content
 }
 
 fn up_next_tab(app: &App) -> Element<'_, Message> {

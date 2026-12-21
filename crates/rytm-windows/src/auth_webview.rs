@@ -139,7 +139,13 @@ fn run_webview2_login_loop(user_data_dir: PathBuf) -> Result<String> {
                                 move |_, _| {
                                     let mut uri_ptr = PWSTR::null();
                                     let url = if unsafe { wv_clone.Source(&mut uri_ptr) }.is_ok() {
-                                        unsafe { uri_ptr.to_string().unwrap_or_default() }
+                                        let s = unsafe { uri_ptr.to_string().unwrap_or_default() };
+                                        unsafe {
+                                            windows::Win32::System::Com::CoTaskMemFree(Some(
+                                                uri_ptr.0 as _,
+                                            ));
+                                        }
+                                        s
                                     } else {
                                         String::new()
                                     };
@@ -255,6 +261,10 @@ fn check_cookies_and_finish(
                     {
                         let name = unsafe { name_ptr.to_string().unwrap_or_default() };
                         let val = unsafe { val_ptr.to_string().unwrap_or_default() };
+                        unsafe {
+                            windows::Win32::System::Com::CoTaskMemFree(Some(name_ptr.0 as _));
+                            windows::Win32::System::Com::CoTaskMemFree(Some(val_ptr.0 as _));
+                        }
                         if name == "SAPISID"
                             || name == "__Secure-3PAPISID"
                             || name == "__Secure-1PAPISID"

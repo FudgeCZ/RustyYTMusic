@@ -93,6 +93,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let show_layout_toggle = matches!(app.library_tab, LibraryTab::Playlists | LibraryTab::LocalPlaylists);
     tab_row = tab_row.push(space::horizontal());
+    // Keep `text_input` BEFORE the conditional layout toggle so tab switches never shift
+    // its child index and drop focus!
+    tab_row = tab_row.push(
+        text_input("Filter library...", &app.library_filter)
+            .on_input(Message::LibraryFilterChanged)
+            .style(theme::search_input_style)
+            .padding([7, 14])
+            .size(12)
+            .width(Length::Fixed(185.0)),
+    );
     if show_layout_toggle {
         tab_row = tab_row.push(
             container(
@@ -132,15 +142,6 @@ pub fn view(app: &App) -> Element<'_, Message> {
             }),
         );
     }
-
-    tab_row = tab_row.push(
-        text_input("Filter library...", &app.library_filter)
-            .on_input(Message::LibraryFilterChanged)
-            .style(theme::search_input_style)
-            .padding([7, 14])
-            .size(12)
-            .width(Length::Fixed(210.0)),
-    );
     content = content.push(tab_row);
 
     let q = app.library_filter.to_lowercase();

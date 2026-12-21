@@ -32,6 +32,7 @@ pub struct StreamResolver {
     yt_dlp_path: PathBuf,
     allow_yt_dlp: bool,
     url_cache: Arc<Mutex<HashMap<(String, u8), (ResolvedStream, Instant)>>>,
+    yt_dlp_dl_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl StreamResolver {
@@ -41,6 +42,7 @@ impl StreamResolver {
             yt_dlp_path,
             allow_yt_dlp,
             url_cache: Arc::new(Mutex::new(HashMap::new())),
+            yt_dlp_dl_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -218,19 +220,29 @@ impl StreamResolver {
             ranges.push((1_048_576, 1_064_959));
         }
 
+        let mut probes = JoinSet::new();
         for (start, end) in ranges {
-            match self
-                .client
-                .http()
-                .get(&stream.url)
-                .header("User-Agent", ua)
-                .header("Range", format!("bytes={start}-{end}"))
-                .timeout(Duration::from_millis(2500))
-                .send()
-                .await
-            {
-                Ok(resp) if resp.status().is_success() => {}
-                _ => return false,
+            let http = self.client.http().clone();
+            let url = stream.url.clone();
+            let ua = ua.to_string();
+            probes.spawn(async move {
+                match http
+                    .get(&url)
+                    .header("User-Agent", ua)
+                    .header("Range", format!("bytes={start}-{end}"))
+                    .timeout(Duration::from_millis(2500))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => true,
+                    _ => false,
+                }
+            });
+        }
+        while let Some(res) = probes.join_next().await {
+            if !matches!(res, Ok(true)) {
+                probes.abort_all();
+                return false;
             }
         }
         true
@@ -481,6 +493,7 @@ impl StreamResolver {
     }
 
     async fn ensure_yt_dlp(&self) -> Result<PathBuf> {
+        let _guard = self.yt_dlp_dl_lock.lock().await;
         if self.yt_dlp_path.exists() {
             return Ok(self.yt_dlp_path.clone());
         }
@@ -488,6 +501,7 @@ impl StreamResolver {
         if let Ok(status) = tokio::process::Command::new("yt-dlp")
             .arg("--version")
             .creation_flags(0x0800_0000)
+            .kill_on_drop(true)
             .status()
             .await
         {
@@ -501,12 +515,13 @@ impl StreamResolver {
             self.yt_dlp_path.display()
         );
         if let Some(parent) = self.yt_dlp_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
         let bytes = self
             .client
             .http()
             .get(YTDLP_WIN_RELEASE_URL)
+            .timeout(Duration::from_secs(120))
             .send()
             .await?
             .error_for_status()?

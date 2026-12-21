@@ -112,6 +112,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let left = container(left_inner)
         .width(Length::FillPortion(1))
+        .clip(true)
         .align_y(Alignment::Center);
 
     // ---- CENTER (Fixed 520px — ALWAYS dead-center horizontally because left == right!) ----
@@ -377,6 +378,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let right = container(right_row)
         .width(Length::FillPortion(1))
+        .clip(true)
         .align_y(Alignment::Center);
 
     let bar_row = container(

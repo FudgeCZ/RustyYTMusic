@@ -117,8 +117,9 @@ pub fn view<'a>(app: &'a App, main_id: window::Id) -> Element<'a, Message> {
                 13.0,
                 if app.account.signed_in { TEXT_PRIMARY } else { pal.accent },
             ),
-            text(account_label)
+            text(theme::truncate_ellipsis(&account_label, 14))
                 .size(12)
+                .wrapping(text::Wrapping::None)
                 .font(theme::font_medium())
                 .color(TEXT_PRIMARY),
         ]

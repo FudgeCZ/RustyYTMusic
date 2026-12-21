@@ -472,7 +472,9 @@ impl App {
             let l2 = lyrics.lines.get(1).map(|l| l.text.clone()).unwrap_or_default();
             return (l1, l2);
         }
-        let pos = self.position_ms as i64 + self.lyrics_offset_ms;
+        let pos = self.position_ms as i64
+            + self.lyrics_offset_ms
+            + self.settings.lyrics_global_offset_ms;
         if let Some(idx) = lyrics.active_line_index(pos) {
             let l1 = lyrics.lines.get(idx).map(|l| l.text.clone()).unwrap_or_default();
             let l2 = lyrics
@@ -503,24 +505,29 @@ impl App {
             && self.route == Route::Settings
             && self.settings_cat == SettingsCategory::Animations;
 
+        let ui_visible = !self.main_hidden || self.mini_window_id.is_some();
         // Native VSync (`window::frames()`) ONLY during active transitions (sheet slide, route fade, spring lyrics, heart/play bounce).
-        let needs_vsync = self.settings.animations_enabled && self.anim.is_transitioning();
+        let needs_vsync =
+            ui_visible && self.settings.animations_enabled && self.anim.is_transitioning();
+        // Video frame polling & FFmpeg download progress run even when animations are disabled.
+        let needs_video_or_dl = ui_visible
+            && ((self.video_player.is_some() && (self.now_playing_open || self.zen_mode))
+                || self.ffmpeg_downloading);
         // Steady-state audio visualizer, mesh drift, buffer shimmer, settings demo & shimmer run at a crisp 30 fps
-        // and drop to 0 fps when paused/stopped or idle!
-        let needs_live_30fps = self.settings.animations_enabled
+        // and drop to 0 fps when paused/stopped, hidden in tray, or idle!
+        let needs_live_30fps = ui_visible
             && !needs_vsync
-            && (has_live_peaks
-                || has_shimmer
-                || is_buffering_visible
-                || in_motion_settings
-                || self.video_player.is_some()
-                || self.ffmpeg_downloading
-                || (is_playing
-                    && has_live_visuals
-                    && (self.settings.visualizer_bars_enabled
-                        || self.settings.bass_reactive_glow_enabled
-                        || self.settings.mesh_backdrop_enabled
-                        || self.settings.album_art_breathing)));
+            && (needs_video_or_dl
+                || (self.settings.animations_enabled
+                    && (has_live_peaks
+                        || has_shimmer
+                        || is_buffering_visible
+                        || in_motion_settings
+                        || (is_playing
+                            && has_live_visuals
+                            && (self.settings.visualizer_bars_enabled
+                                || self.settings.bass_reactive_glow_enabled
+                                || self.settings.mesh_backdrop_enabled)))));
 
         let tick_ms = if is_playing || self.self_test.is_some() {
             100
@@ -543,6 +550,7 @@ impl App {
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
             Message::Tick => self.handle_tick(),
+            Message::Noop => Task::none(),
             Message::SelfTestScreenshot(name, shot) => {
                 crate::self_test::handle_screenshot(self, name, shot)
             }
@@ -1308,6 +1316,7 @@ impl App {
                 self.show_toast(format!("Playing next: {}", track.title));
                 self.queue.play_next(track);
                 self.preloaded_video_id = None;
+                self.audio.send(AudioCommand::ClearPreload);
                 Task::none()
             }
             Message::AddToQueue(track) => {
@@ -1315,6 +1324,7 @@ impl App {
                 self.show_toast(format!("Added to Queue: {}", track.title));
                 self.queue.add_to_queue(track);
                 self.preloaded_video_id = None;
+                self.audio.send(AudioCommand::ClearPreload);
                 Task::none()
             }
             Message::StartRadio(track) => {
@@ -1331,6 +1341,7 @@ impl App {
                     self.queue.context_label = Some(format!("Radio • {}", track.title));
                     self.queue.context_queue.clear();
                     self.preloaded_video_id = None;
+                    self.audio.send(AudioCommand::ClearPreload);
                     self.show_toast(format!("Starting Radio from {}", track.title));
                     self.spawn_radio_fetch(track.video_id)
                 } else {
@@ -1339,7 +1350,8 @@ impl App {
                         Some(format!("Radio • {}", track.title)),
                     );
                     self.queue.context_queue.clear();
-                    self.start_current_track(0)
+                    let vid = track.video_id.clone();
+                    Task::batch([self.start_current_track(0), self.spawn_radio_fetch(vid)])
                 }
             }
             Message::TogglePlayPause => {
@@ -1405,7 +1417,11 @@ impl App {
                 scroll_t
             }
             Message::SeekMs(ms) => {
-                let target = ms.min(self.duration_ms.max(ms));
+                let target = if self.duration_ms > 0 {
+                    ms.min(self.duration_ms)
+                } else {
+                    ms
+                };
                 self.position_ms = target;
                 self.audio.send(AudioCommand::Seek(target));
                 self.sync_external_states(true);
@@ -1437,12 +1453,14 @@ impl App {
             Message::ToggleShuffle => {
                 self.queue.toggle_shuffle();
                 self.preloaded_video_id = None;
+                self.audio.send(AudioCommand::ClearPreload);
                 self.sync_external_states(false);
                 Task::none()
             }
             Message::CycleRepeat => {
                 self.queue.cycle_repeat();
                 self.preloaded_video_id = None;
+                self.audio.send(AudioCommand::ClearPreload);
                 self.sync_external_states(false);
                 Task::none()
             }
@@ -1471,6 +1489,7 @@ impl App {
                 if idx > 0 {
                     self.queue.move_priority(idx, idx - 1);
                     self.preloaded_video_id = None;
+                    self.audio.send(AudioCommand::ClearPreload);
                 }
                 Task::none()
             }
@@ -1478,22 +1497,26 @@ impl App {
                 if idx + 1 < self.queue.priority_queue.len() {
                     self.queue.move_priority(idx, idx + 1);
                     self.preloaded_video_id = None;
+                    self.audio.send(AudioCommand::ClearPreload);
                 }
                 Task::none()
             }
             Message::RemovePriority(idx) => {
                 self.queue.remove_priority(idx);
                 self.preloaded_video_id = None;
+                self.audio.send(AudioCommand::ClearPreload);
                 Task::none()
             }
             Message::RemoveContext(idx) => {
                 self.queue.remove_context(idx);
                 self.preloaded_video_id = None;
+                self.audio.send(AudioCommand::ClearPreload);
                 Task::none()
             }
             Message::ClearPriorityQueue => {
                 self.queue.clear_priority();
                 self.preloaded_video_id = None;
+                self.audio.send(AudioCommand::ClearPreload);
                 Task::none()
             }
             Message::SwitchSongVideoVariant => {
@@ -1732,7 +1755,7 @@ impl App {
                                     counterpart_id: cid,
                                 })
                             },
-                            |opt| opt.unwrap_or(Message::Tick),
+                            |opt| opt.unwrap_or(Message::Noop),
                         ));
                     }
                 }
@@ -1925,6 +1948,15 @@ impl App {
                         }
                     }
                 }
+                if new_status == LikeStatus::Liked {
+                    if !self.liked_songs.iter().any(|t| t.video_id == track.video_id) {
+                        let mut liked = track.clone();
+                        liked.like_status = LikeStatus::Liked;
+                        self.liked_songs.insert(0, liked);
+                    }
+                } else {
+                    self.liked_songs.retain(|t| t.video_id != track.video_id);
+                }
                 self.sync_external_states(false);
 
                 if self.client.is_authenticated() {
@@ -1997,14 +2029,12 @@ impl App {
                     Task::none()
                 }
             }
-            Message::OfflineDownloadFinished { video_id, result } => {
+            Message::OfflineDownloadFinished { track, result } => {
                 match result {
                     Ok((path, size)) => {
-                        if let Some(track) = self.find_track_anywhere(&video_id) {
-                            let _ = self.db.record_offline_track(&track, &path, size);
-                            self.offline_tracks = self.db.list_offline_tracks();
-                            self.show_toast(format!("Saved '{}' offline!", track.title));
-                        }
+                        let _ = self.db.record_offline_track(&track, &path, size);
+                        self.offline_tracks = self.db.list_offline_tracks();
+                        self.show_toast(format!("Saved '{}' offline!", track.title));
                     }
                     Err(e) => self.show_toast(format!("Offline download failed: {e}")),
                 }
@@ -2517,11 +2547,7 @@ impl App {
                 {
                     Ok(loaded) => {
                         self.settings = loaded;
-                        crate::widgets::smooth_scroll::configure(
-                            self.settings.smooth_scroll_enabled,
-                            self.settings.smooth_scroll_speed,
-                            self.settings.smooth_scroll_damping,
-                        );
+                        self.apply_all_settings();
                         let _ = self.db.save_settings(&self.settings);
                         self.show_toast("Imported settings_export.json!".into());
                     }
@@ -2531,11 +2557,7 @@ impl App {
             }
             Message::ResetSettingsDefaults => {
                 self.settings = AppSettings::default();
-                crate::widgets::smooth_scroll::configure(
-                    self.settings.smooth_scroll_enabled,
-                    self.settings.smooth_scroll_speed,
-                    self.settings.smooth_scroll_damping,
-                );
+                self.apply_all_settings();
                 let _ = self.db.save_settings(&self.settings);
                 self.show_toast("Settings reset to defaults".into());
                 Task::none()
@@ -2734,6 +2756,9 @@ impl App {
                         self.update(Message::CloseContextMenu)
                     } else if self.popover != ActivePopover::None {
                         self.update(Message::SetPopover(ActivePopover::None))
+                    } else if !self.search_suggestions.is_empty() {
+                        self.search_suggestions.clear();
+                        Task::none()
                     } else if self.now_playing_open {
                         self.update(Message::CloseNowPlaying)
                     } else {
@@ -2783,20 +2808,16 @@ impl App {
         let route_lift = (1.0 - route_eased) * self.settings.motion_preset.route_slide_px();
         let route_fade_a = (1.0 - route_eased).powi(2) * 0.42;
 
+        // Keep `column![space, main_view]` structurally constant so Iced never drops
+        // input focus or scroll state when `route_lift` settles to 0.0.
         let main_panel = container(
             stack![
-                if route_lift > 0.5 {
-                    Element::from(
-                        column![
-                            space::vertical().height(Length::Fixed(route_lift)),
-                            main_view,
-                        ]
-                        .width(Length::Fill)
-                        .height(Length::Fill),
-                    )
-                } else {
-                    main_view
-                },
+                column![
+                    space::vertical().height(Length::Fixed(route_lift.max(0.0))),
+                    main_view,
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill),
                 if route_fade_a > 0.006 {
                     Element::from(
                         container(space::horizontal())
@@ -2824,18 +2845,16 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
+        // Keep `stack![main_panel, opaque(now_playing)]` structurally constant whenever
+        // Now Playing is open so scroll positions never reset when the slide settles.
         let center_pane: Element<'_, Message> = if self.now_playing_open {
-            if self.anim.now_playing_open_t >= 0.995 {
-                views::now_playing::view(self)
-            } else {
-                stack![
-                    main_panel,
-                    iced::widget::opaque(views::now_playing::view(self)),
-                ]
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-            }
+            stack![
+                main_panel,
+                iced::widget::opaque(views::now_playing::view(self)),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
         } else {
             main_panel.into()
         };
@@ -3255,13 +3274,11 @@ impl App {
                     let stream = resolver.resolve(&vid, quality).await?;
                     tokio::fs::create_dir_all(&out_dir).await?;
                     let dest = out_dir.join(format!("{vid}.m4a"));
-                    let bytes = http
-                        .get(&stream.url)
-                        .send()
-                        .await?
-                        .error_for_status()?
-                        .bytes()
-                        .await?;
+                    let mut req = http.get(&stream.url).timeout(Duration::from_secs(120));
+                    if let Some(ua) = &stream.user_agent {
+                        req = req.header("User-Agent", ua);
+                    }
+                    let bytes = req.send().await?.error_for_status()?.bytes().await?;
                     let len = bytes.len() as u64;
                     tokio::fs::write(&dest, &bytes).await?;
                     Ok::<_, anyhow::Error>((dest, len))
@@ -3270,12 +3287,30 @@ impl App {
                 .map_err(|e| e.to_string());
 
                 Message::OfflineDownloadFinished {
-                    video_id: vid,
+                    track,
                     result: res,
                 }
             },
             |m| m,
         )
+    }
+
+    fn apply_all_settings(&mut self) {
+        crate::widgets::smooth_scroll::configure(
+            self.settings.smooth_scroll_enabled,
+            self.settings.smooth_scroll_speed,
+            self.settings.smooth_scroll_damping,
+        );
+        self.audio.send(AudioCommand::SetVolume(self.settings.volume));
+        self.audio.send(AudioCommand::SetMuted(self.settings.muted));
+        self.audio.send(AudioCommand::SetEq(self.settings.eq.clone()));
+        self.audio.send(AudioCommand::SetSpeed(self.settings.playback_speed));
+        self.audio.send(AudioCommand::SetCrossfade(self.settings.crossfade_secs));
+        self.audio.send(AudioCommand::SetNormalize(self.settings.normalize_loudness));
+        self.queue.autoplay_radio = self.settings.autoplay_radio;
+        self.stream_resolver.set_allow_yt_dlp(self.settings.yt_dlp_fallback);
+        self.discord.update(PresenceUpdate::SetEnabled(self.settings.discord_rpc_enabled));
+        let _ = rytm_windows::set_start_with_windows(self.settings.start_with_windows);
     }
 
     fn handle_tick(&mut self) -> Task<Message> {
@@ -3349,7 +3384,8 @@ impl App {
                     // Gapless / Crossfade pre-buffer trigger (25s ahead so the entire next track finishes caching before transition)
                     let preload_window_ms =
                         ((self.settings.crossfade_secs as u64) + 10).max(25) * 1000;
-                    if self.duration_ms > 0
+                    if self.settings.gapless_enabled
+                        && self.duration_ms > 0
                         && self.duration_ms.saturating_sub(self.position_ms) <= preload_window_ms
                     {
                         if let Some(next_track) = self.queue.peek_next().cloned() {
@@ -3394,6 +3430,10 @@ impl App {
                                 tasks.push(self.start_video_at(cur.video_id.clone(), 0));
                             }
                             let _ = self.db.record_play(&cur);
+                            self.play_history = self.db.recent_history(80);
+                            self.recap_stats = self
+                                .db
+                                .compute_recap(self.recap_range.days(), rytm_windows::local_utc_offset_secs());
                             self.duration_ms = cur.duration_ms;
                             self.lyrics_offset_ms = self.db.get_lyrics_offset(&cur.video_id);
                             self.current_lyrics = self.db.get_cached_lyrics(&cur.video_id);
@@ -3417,10 +3457,11 @@ impl App {
                                 self.lyrics_loading = true;
                                 let fetcher = self.lyrics_fetcher.clone();
                                 let vid = cur.video_id.clone();
+                                let prio = self.settings.lyrics_provider_priority;
                                 tasks.push(Task::perform(
                                     async move {
                                         let res = fetcher
-                                            .fetch_for_track(&cur)
+                                            .fetch_for_track_with_priority(&cur, prio)
                                             .await
                                             .map_err(|e| e.to_string());
                                         Message::LyricsLoaded {
@@ -3431,6 +3472,10 @@ impl App {
                                     |m| m,
                                 ));
                             }
+                            if self.queue.needs_radio_refill() {
+                                tasks.push(self.spawn_radio_fetch(video_id.clone()));
+                            }
+                            tasks.push(self.prefetch_upcoming_tracks());
                             self.push_smtc_metadata();
                             self.sync_external_states(true);
                         }
@@ -3514,10 +3559,16 @@ impl App {
         for cmd in smtc_cmds {
             match cmd {
                 SmtcCommand::Play => {
-                    self.audio.send(AudioCommand::Resume);
-                    if let Some(cur) = self.queue.current.clone() {
-                        if cur.video_type == MusicVideoType::OmvVideo && self.video_player.is_none() {
-                            tasks.push(self.start_video_at(cur.video_id, self.position_ms));
+                    if self.playback_state == PlaybackState::Stopped {
+                        if self.queue.current.is_some() {
+                            tasks.push(self.start_current_track(0));
+                        }
+                    } else {
+                        self.audio.send(AudioCommand::Resume);
+                        if let Some(cur) = self.queue.current.clone() {
+                            if cur.video_type == MusicVideoType::OmvVideo && self.video_player.is_none() {
+                                tasks.push(self.start_video_at(cur.video_id, self.position_ms));
+                            }
                         }
                     }
                 }
@@ -3534,10 +3585,14 @@ impl App {
                 SmtcCommand::Seek(ms) => tasks.push(self.update(Message::SeekMs(ms))),
                 SmtcCommand::SetShuffle(on) => {
                     self.queue.set_shuffle(on);
+                    self.preloaded_video_id = None;
+                    self.audio.send(AudioCommand::ClearPreload);
                     self.sync_external_states(false);
                 }
                 SmtcCommand::SetRepeat(r) => {
                     self.queue.repeat = r;
+                    self.preloaded_video_id = None;
+                    self.audio.send(AudioCommand::ClearPreload);
                     self.sync_external_states(false);
                 }
             }
@@ -3730,7 +3785,7 @@ impl App {
                     rgba,
                 })
             },
-            |opt| opt.unwrap_or(Message::Tick),
+            |opt| opt.unwrap_or(Message::Noop),
         )
     }
 
@@ -3918,7 +3973,8 @@ impl App {
         self.last_anim_instant = Instant::now();
 
         let target_y = self.estimate_lyric_center_y(lyrics, active_idx, full_lyrics);
-        let immediate = was_reset && !self.settings.animations_enabled;
+        let immediate = !self.settings.animations_enabled;
+        let _ = was_reset;
         self.anim.set_lyrics_target_for_line(
             Some(active_idx),
             target_y,

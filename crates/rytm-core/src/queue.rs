@@ -203,11 +203,10 @@ impl PlaybackQueue {
             return Some(t);
         }
         if self.repeat == RepeatMode::All {
-            return self
-                .original_context
-                .first()
-                .or_else(|| self.history.first())
-                .or(self.current.as_ref());
+            if !self.original_context.is_empty() {
+                return self.original_context.first();
+            }
+            return self.current.as_ref();
         }
         None
     }
@@ -236,7 +235,10 @@ impl PlaybackQueue {
 
         if self.repeat == RepeatMode::All {
             if !self.original_context.is_empty() {
+                // Keep index 0 deterministic so `peek_next()` / preloading matches `next_track()`.
+                // Shuffle only the remaining tail when shuffle is enabled.
                 let mut list = self.original_context.clone();
+                let first = list.remove(0);
                 if self.shuffle {
                     let mut rng = rand::rng();
                     list.shuffle(&mut rng);
@@ -244,7 +246,6 @@ impl PlaybackQueue {
                 if let Some(prev) = self.current.take() {
                     self.push_history(prev);
                 }
-                let first = list.remove(0);
                 self.current = Some(first);
                 self.context_queue = VecDeque::from(list);
                 return self.current.as_ref();

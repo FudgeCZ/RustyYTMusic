@@ -356,9 +356,18 @@ fn run_prefetch_worker(
 
     if should_finalize {
         if let Some(final_path) = &final_cache_path {
-            if std::fs::copy(&temp_path, final_path).is_ok() {
-                if let Some(cb) = on_cached.lock().unwrap().take() {
-                    cb(final_path.clone(), total_len);
+            if !final_path.exists() {
+                let stage_path = final_path.with_extension(format!("m4a.{}.stage", std::process::id()));
+                if std::fs::copy(&temp_path, &stage_path).is_ok() {
+                    let _ = std::fs::rename(&stage_path, final_path);
+                    let _ = std::fs::remove_file(&stage_path);
+                    if final_path.exists() {
+                        if let Some(cb) = on_cached.lock().unwrap().take() {
+                            cb(final_path.clone(), total_len);
+                        }
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&stage_path);
                 }
             }
         }

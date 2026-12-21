@@ -92,13 +92,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
         back_btn,
         thumb,
         column![
-            text(track.title.as_str())
+            text(theme::truncate_ellipsis(&track.title, 48))
                 .size(18)
+                .wrapping(text::Wrapping::None)
                 .font(theme::font_bold())
                 .color(TEXT_PRIMARY),
             row![
-                text(track.artist_display())
+                text(theme::truncate_ellipsis(&track.artist_display(), 42))
                     .size(12)
+                    .wrapping(text::Wrapping::None)
                     .font(theme::font_medium())
                     .color(Color::from_rgba(1.0, 1.0, 1.0, 0.74)),
                 container(
@@ -120,8 +122,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .spacing(8)
             .align_y(Alignment::Center),
         ]
-        .spacing(2),
-        space::horizontal(),
+        .spacing(2)
+        .clip(true)
+        .width(Length::Fill),
         container(
             row![
                 text(format!("Sync {:+.2}s", offset_secs))
@@ -359,46 +362,49 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .add_stop(1.0, Color::from_rgba(0.0, 0.0, 0.0, 0.72)),
     ));
 
-    if let Some(h) = blurred_handle {
-        container(
-            stack![
-                image(h)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .content_fit(ContentFit::Cover),
-                container(space::horizontal())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(scrim_bg),
-                        ..Default::default()
-                    }),
-                foreground,
-            ]
+    // Always keep `stack![bg_layer, scrim, foreground]` structurally constant so async
+    // blurred backdrop loading never resets `full_lyrics_scroll_id`!
+    let bg_layer: Element<'_, Message> = if let Some(h) = blurred_handle {
+        image(h)
             .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true)
-        .style(|_| container::Style {
-            border: Border {
-                radius: Radius::from(12.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .into()
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover)
+            .into()
     } else {
-        foreground
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fill)
             .style(move |_| container::Style {
                 background: Some(canvas_bg),
-                border: Border {
-                    radius: Radius::from(12.0),
-                    ..Default::default()
-                },
                 ..Default::default()
             })
             .into()
-    }
+    };
+
+    container(
+        stack![
+            bg_layer,
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(scrim_bg),
+                    ..Default::default()
+                }),
+            foreground,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .clip(true)
+    .style(|_| container::Style {
+        border: Border {
+            radius: Radius::from(12.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .into()
 }

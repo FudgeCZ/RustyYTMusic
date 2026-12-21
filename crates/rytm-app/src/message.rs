@@ -269,7 +269,7 @@ pub enum Message {
     DownloadOffline(Track),
     DownloadPlaylistOffline,
     OfflineDownloadFinished {
-        video_id: String,
+        track: Track,
         result: Result<(PathBuf, u64), String>,
     },
     RemoveOffline(String),
@@ -392,6 +392,7 @@ pub enum Message {
     OpenUpdatePage(String),
     GlobalShortcut(ShortcutAction),
     DismissToast,
+    Noop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

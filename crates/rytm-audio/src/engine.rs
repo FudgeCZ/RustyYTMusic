@@ -88,6 +88,7 @@ pub enum AudioCommand {
     PreloadNext {
         spec: AudioSourceSpec,
     },
+    ClearPreload,
     Pause,
     Resume,
     Seek(u64),
@@ -537,8 +538,16 @@ fn run_audio_thread(
     let mut last_tick = Instant::now();
 
     let max_ring_samples = (out_sr as usize) / 4 * 2; // ~250ms low-latency buffer
+    let mut preload_gen: u64 = 0;
+    let mut produced: Vec<f32> = Vec::new();
+    let (preloaded_tx, preloaded_rx) = std::sync::mpsc::sync_channel::<(u64, Deck)>(2);
 
     while !shutdown.load(Ordering::Relaxed) {
+        while let Ok((req_gen, d)) = preloaded_rx.try_recv() {
+            if req_gen == preload_gen {
+                next_deck = Some(d);
+            }
+        }
         // Drain pending commands non-blocking
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
@@ -548,6 +557,7 @@ fn run_audio_thread(
                     ring.lock().unwrap().clear();
                     let _ = event_tx.send(AudioEvent::StateChanged(state));
                     next_deck = None;
+                    preload_gen = preload_gen.wrapping_add(1);
                     match Deck::open(spec, event_tx.clone()) {
                         Ok(mut deck) => {
                             if start_ms > 0 {
@@ -579,20 +589,31 @@ fn run_audio_thread(
                     }
                 }
                 AudioCommand::PreloadNext { spec } => {
-                    // Only preload if not already preloaded for that video_id
+                    // Open on a background thread so blocking HTTP/Symphonia I/O never stalls the ~250ms ring buffer.
                     if next_deck
                         .as_ref()
                         .map(|d| d.video_id.as_str())
                         != Some(spec.video_id())
                     {
-                        match Deck::open(spec, event_tx.clone()) {
-                            Ok(mut d) => {
-                                d.fill_until(4096);
-                                next_deck = Some(d);
-                            }
-                            Err(e) => warn!("Preload next deck failed: {e}"),
-                        }
+                        preload_gen = preload_gen.wrapping_add(1);
+                        let req_gen = preload_gen;
+                        let ev_tx = event_tx.clone();
+                        let out_tx = preloaded_tx.clone();
+                        std::thread::Builder::new()
+                            .name("rytm-audio-preload".into())
+                            .spawn(move || match Deck::open(spec, ev_tx) {
+                                Ok(mut d) => {
+                                    d.fill_until(4096);
+                                    let _ = out_tx.send((req_gen, d));
+                                }
+                                Err(e) => warn!("Preload next deck failed: {e}"),
+                            })
+                            .ok();
                     }
+                }
+                AudioCommand::ClearPreload => {
+                    preload_gen = preload_gen.wrapping_add(1);
+                    next_deck = None;
                 }
                 AudioCommand::Pause => {
                     if state == PlaybackState::Playing {
@@ -629,6 +650,7 @@ fn run_audio_thread(
                 AudioCommand::Stop => {
                     active_deck = None;
                     next_deck = None;
+                    preload_gen = preload_gen.wrapping_add(1);
                     state = PlaybackState::Stopped;
                     playing_flag.store(false, Ordering::Relaxed);
                     ring.lock().unwrap().clear();
@@ -644,7 +666,8 @@ fn run_audio_thread(
             };
 
             if need_frames > 0 {
-                let mut produced = Vec::with_capacity(need_frames * 2);
+                produced.clear();
+                produced.reserve(need_frames * 2);
                 let mut transitioned_vid: Option<String> = None;
                 let mut ended_vid: Option<String> = None;
                 let mut failed_info: Option<(String, u64, String)> = None;
@@ -712,7 +735,7 @@ fn run_audio_thread(
                         spectrum.store(&levels);
                     }
                     let mut q = ring.lock().unwrap();
-                    q.extend(produced);
+                    q.extend(produced.iter().copied());
                 }
 
                 if let Some((vid, pos_ms, error)) = failed_info {

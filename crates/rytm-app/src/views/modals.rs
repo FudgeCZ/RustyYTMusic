@@ -24,21 +24,25 @@ pub fn overlay_view(app: &App) -> Option<Element<'_, Message>> {
             ActivePopover::FfmpegMissing => ffmpeg_missing_modal(app),
         }
     };
+    // Keep `backdrop` covering 100% of the window at all times (move `lift` inside)
+    // and wrap in `opaque` so clicks/scrolls never leak through to the page underneath.
     Some(
-        container(
-            column![
-                space::vertical().height(Length::Fixed(lift)),
-                inner,
-            ]
+        iced::widget::opaque(
+            container(
+                column![
+                    space::vertical().height(Length::Fixed(lift.max(0.0))),
+                    inner,
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
             .width(Length::Fill)
-            .height(Length::Fill),
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, backdrop_a * 0.28))),
+                ..Default::default()
+            }),
         )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, backdrop_a * 0.28))),
-            ..Default::default()
-        })
         .into(),
     )
 }
@@ -579,23 +583,27 @@ fn ffmpeg_missing_modal(app: &App) -> Element<'_, Message> {
         let accent = pal.accent;
 
         let bar = container(
-            row![
-                container(space::horizontal())
-                    .width(Length::FillPortion(fill_pct.max(1)))
-                    .height(Length::Fixed(6.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(accent)),
-                        border: iced::Border {
-                            radius: 3.0.into(),
+            if fill_pct == 0 {
+                row![space::horizontal().width(Length::Fill)].width(Length::Fill)
+            } else {
+                row![
+                    container(space::horizontal())
+                        .width(Length::FillPortion(fill_pct))
+                        .height(Length::Fixed(6.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(accent)),
+                            border: iced::Border {
+                                radius: 3.0.into(),
+                                ..Default::default()
+                            },
                             ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                container(space::horizontal())
-                    .width(Length::FillPortion(remain_pct.max(if fill_pct == 0 { 1 } else { 0 })))
-                    .height(Length::Fixed(6.0)),
-            ]
-            .width(Length::Fill),
+                        }),
+                    container(space::horizontal())
+                        .width(Length::FillPortion(remain_pct))
+                        .height(Length::Fixed(6.0)),
+                ]
+                .width(Length::Fill)
+            },
         )
         .width(Length::Fill)
         .height(Length::Fixed(6.0))

@@ -91,6 +91,16 @@ pub async fn download_ffmpeg(
     let extract_dir = dest_dir.join("ffmpeg-extract");
     let final_exe = dest_dir.join("ffmpeg.exe");
 
+    // Keep download cleanup on all exit paths (including early errors).
+    struct TempCleanup(PathBuf, PathBuf);
+    impl Drop for TempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+    let _cleanup = TempCleanup(zip_path.clone(), extract_dir.clone());
+
     let mut resp = client
         .get(FFMPEG_DOWNLOAD_URL)
         .send()
@@ -248,7 +258,7 @@ impl VideoPlayer {
         let exited = Arc::new(AtomicBool::new(false));
         let decoded_any = Arc::new(AtomicBool::new(false));
         let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-        let latest = Arc::new(Mutex::new(None));
+        let latest: Arc<Mutex<Option<VideoFrame>>> = Arc::new(Mutex::new(None));
 
         let stop_bg = stop.clone();
         let exited_bg = exited.clone();
@@ -317,18 +327,29 @@ impl VideoPlayer {
                 }
 
                 if let Some(mut stdout) = stdout_opt {
+                    // Double-buffer swap avoids cloning 1.33 MB 24x/sec (~32 MB/s).
                     let mut buf = vec![0u8; FRAME_BYTES];
+                    let mut spare = vec![0u8; FRAME_BYTES];
                     while !stop_bg.load(Ordering::Relaxed) {
                         if stdout.read_exact(&mut buf).is_err() {
                             break;
                         }
                         decoded_bg.store(true, Ordering::Relaxed);
                         if let Ok(mut guard) = latest_bg.lock() {
+                            if let Some(mut prev) = guard.take() {
+                                prev.rgba.resize(FRAME_BYTES, 0);
+                                spare = prev.rgba;
+                            }
+                            let ready = std::mem::replace(&mut buf, spare);
+                            spare = Vec::new();
                             *guard = Some(VideoFrame {
                                 width: VIDEO_W,
                                 height: VIDEO_H,
-                                rgba: buf.clone(),
+                                rgba: ready,
                             });
+                            if buf.len() != FRAME_BYTES {
+                                buf = vec![0u8; FRAME_BYTES];
+                            }
                         }
                     }
                 }

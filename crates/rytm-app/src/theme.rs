@@ -45,7 +45,7 @@ pub const BORDER_HAIRLINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.065);
 pub const YTM_RED: Color = Color::from_rgb(1.0, 0.0, 0.20); // #FF0033
 pub const TEXT_PRIMARY: Color = Color::from_rgb(0.98, 0.98, 0.99);
 pub const TEXT_SECONDARY: Color = Color::from_rgb(0.66, 0.66, 0.70);
-pub const TEXT_MUTED: Color = Color::from_rgb(0.44, 0.44, 0.49);
+pub const TEXT_MUTED: Color = Color::from_rgb(0.55, 0.55, 0.60);
 pub const SPOTIFY_GREEN: Color = Color::from_rgb(0.114, 0.725, 0.329);
 
 /// Material 3 / Material You dark tonal roles derived dynamically from a seed color.
