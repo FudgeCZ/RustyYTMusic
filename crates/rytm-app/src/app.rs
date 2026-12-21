@@ -1391,6 +1391,13 @@ impl App {
                 self.sync_external_states(false);
                 Task::none()
             }
+            Message::JumpToHistory(idx) => {
+                if self.queue.jump_to_history(idx).is_some() {
+                    self.start_current_track(0)
+                } else {
+                    Task::none()
+                }
+            }
             Message::JumpToPriority(idx) => {
                 if self.queue.jump_to_priority(idx).is_some() {
                     self.start_current_track(0)

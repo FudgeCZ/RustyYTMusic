@@ -140,6 +140,23 @@ impl PlaybackQueue {
         }
     }
 
+    /// Jump directly to a previously played item in `history`.
+    /// Moves the current track and any later history items back to the front of `context_queue`.
+    pub fn jump_to_history(&mut self, history_index: usize) -> Option<&Track> {
+        if history_index >= self.history.len() {
+            return None;
+        }
+        if let Some(cur) = self.current.take() {
+            self.context_queue.push_front(cur);
+        }
+        let later: Vec<Track> = self.history.drain((history_index + 1)..).collect();
+        for skipped in later.into_iter().rev() {
+            self.context_queue.push_front(skipped);
+        }
+        self.current = self.history.pop();
+        self.current.as_ref()
+    }
+
     /// Jump directly to an item in the priority queue.
     pub fn jump_to_priority(&mut self, index: usize) -> Option<&Track> {
         if index >= self.priority_queue.len() {
@@ -372,6 +389,25 @@ mod tests {
 
         assert_eq!(q.prev_track(1000), PrevAction::SwitchedTrack);
         assert_eq!(q.current.as_ref().unwrap().video_id, "A");
+    }
+
+    #[test]
+    fn jump_to_history_restores_intervening_tracks_to_front() {
+        let mut q = PlaybackQueue::default();
+        q.play_context(
+            vec![dummy_track("A"), dummy_track("B"), dummy_track("C"), dummy_track("D")],
+            0,
+            None,
+        );
+        q.next_track(false); // cur B, hist [A]
+        q.next_track(false); // cur C, hist [A, B]
+        assert_eq!(q.history.len(), 2);
+
+        let jumped = q.jump_to_history(0).unwrap().video_id.clone();
+        assert_eq!(jumped, "A");
+        assert!(q.history.is_empty());
+        let upcoming: Vec<&str> = q.context_queue.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(upcoming, vec!["B", "C", "D"]);
     }
 
     #[test]

@@ -799,8 +799,46 @@ fn up_next_tab(app: &App) -> Element<'_, Message> {
             left: 0.0,
         });
 
+    // Previously played tracks (history before current song, chronological top-to-bottom)
+    if !app.queue.history.is_empty() {
+        let total_hist = app.queue.history.len();
+        let start_idx = total_hist.saturating_sub(20);
+        let shown_count = total_hist - start_idx;
+        list = list.push(
+            container(
+                text(format!("{} ({})", s.previously_played, shown_count))
+                    .size(10)
+                    .font(theme::font_semibold())
+                    .color(TEXT_MUTED),
+            )
+            .padding([6, 6]),
+        );
+        for idx in start_idx..total_hist {
+            if let Some(t) = app.queue.history.get(idx) {
+                list = list.push(
+                    row![
+                        queue_track_row(app, t, false, Some(Message::JumpToHistory(idx))),
+                        space::horizontal().width(Length::Fixed(22.0)),
+                    ]
+                    .spacing(2)
+                    .align_y(Alignment::Center),
+                );
+            }
+        }
+        list = list.push(rule::horizontal(1).style(theme::hairline_rule_style));
+    }
+
     // Current track row highlighted cleanly
     if let Some(cur) = &app.queue.current {
+        list = list.push(
+            container(
+                text(s.now_playing_label)
+                    .size(10)
+                    .font(theme::font_semibold())
+                    .color(pal.m3.primary),
+            )
+            .padding([6, 6]),
+        );
         list = list.push(
             row![
                 queue_track_row(app, cur, true, None),

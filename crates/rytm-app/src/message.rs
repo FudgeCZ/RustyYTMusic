@@ -189,6 +189,7 @@ pub enum Message {
     ToggleMute,
     ToggleShuffle,
     CycleRepeat,
+    JumpToHistory(usize),
     JumpToPriority(usize),
     JumpToContext(usize),
     MovePriorityUp(usize),
