@@ -21,6 +21,7 @@ pub fn overlay_view(app: &App) -> Option<Element<'_, Message>> {
             ActivePopover::SleepTimer => sleep_timer_popover(app),
             ActivePopover::AuthModal => auth_modal(app),
             ActivePopover::CreateLocalPlaylist => create_local_playlist_modal(app),
+            ActivePopover::FfmpegMissing => ffmpeg_missing_modal(app),
         }
     };
     Some(
@@ -561,4 +562,146 @@ fn create_local_playlist_modal(app: &App) -> Element<'_, Message> {
     .on_press(Message::DismissToast);
 
     backdrop(card.into(), Message::SetPopover(ActivePopover::None))
+}
+
+fn ffmpeg_missing_modal(app: &App) -> Element<'_, Message> {
+    let pal = app.palette();
+    let dismiss = Message::SetPopover(ActivePopover::None);
+
+    let body: Element<'_, Message> = if app.ffmpeg_downloading {
+        let (frac, label) = app
+            .ffmpeg_progress
+            .as_ref()
+            .map(|p| (p.progress_fraction(), p.status_label()))
+            .unwrap_or((0.0, "Starting download…".to_string()));
+        let fill_pct = (frac.clamp(0.0, 1.0) * 100.0).round() as u16;
+        let remain_pct = 100u16.saturating_sub(fill_pct);
+        let accent = pal.accent;
+
+        let bar = container(
+            row![
+                container(space::horizontal())
+                    .width(Length::FillPortion(fill_pct.max(1)))
+                    .height(Length::Fixed(6.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(accent)),
+                        border: iced::Border {
+                            radius: 3.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                container(space::horizontal())
+                    .width(Length::FillPortion(remain_pct.max(if fill_pct == 0 { 1 } else { 0 })))
+                    .height(Length::Fixed(6.0)),
+            ]
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(6.0))
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.12))),
+            border: iced::Border {
+                radius: 3.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        column![
+            text(label)
+                .size(12.5)
+                .font(theme::font_medium())
+                .color(TEXT_PRIMARY),
+            bar,
+            text("This happens once. Video playback will start automatically when ready.")
+                .size(11.5)
+                .color(TEXT_MUTED),
+        ]
+        .spacing(10)
+        .into()
+    } else {
+        let mut col = column![
+            text("Video playback needs FFmpeg to decode music video frames locally. Download it automatically to RustyYTMusic's app data folder (~80 MB, one-time)?")
+                .size(12.5)
+                .color(TEXT_SECONDARY),
+        ]
+        .spacing(12);
+
+        if let Some(err) = &app.ffmpeg_error {
+            col = col.push(
+                container(
+                    text(format!("Download failed: {err}"))
+                        .size(11.5)
+                        .color(Color::from_rgb(1.0, 0.55, 0.55)),
+                )
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.9, 0.25, 0.25, 0.14))),
+                    border: iced::Border {
+                        radius: 8.0.into(),
+                        width: 1.0,
+                        color: Color::from_rgba(1.0, 0.4, 0.4, 0.28),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        let primary_label = if app.ffmpeg_error.is_some() {
+            "Retry Download"
+        } else {
+            "Download FFmpeg"
+        };
+
+        col = col.push(
+            row![
+                space::horizontal(),
+                button(
+                    text("Play Audio Only")
+                        .size(12)
+                        .font(theme::font_medium())
+                        .color(TEXT_SECONDARY),
+                )
+                .on_press(dismiss.clone())
+                .style(theme::ghost_button_style)
+                .padding([7, 14]),
+                button(text(primary_label).size(12).font(theme::font_medium()))
+                    .on_press(Message::StartFfmpegDownload)
+                    .style(theme::pill_button_style(true, pal.accent))
+                    .padding([7, 18]),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+
+        col.into()
+    };
+
+    let card = mouse_area(
+        container(
+            column![
+                row![
+                    icons::download(18.0, pal.accent),
+                    text("FFmpeg Required for Video")
+                        .size(16.5)
+                        .font(theme::font_bold())
+                        .color(TEXT_PRIMARY),
+                    space::horizontal(),
+                    modal_close_btn(dismiss.clone()),
+                ]
+                .spacing(9)
+                .align_y(Alignment::Center),
+                body,
+            ]
+            .spacing(14)
+            .width(Length::Fixed(420.0)),
+        )
+        .style(theme::popover_style)
+        .padding(22),
+    )
+    .on_press(Message::DismissToast);
+
+    backdrop(card.into(), dismiss)
 }

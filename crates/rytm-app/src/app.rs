@@ -125,6 +125,9 @@ pub struct App {
     pub video_frame: Option<image::Handle>,
     pub video_loading: bool,
     video_url_cache: Option<(String, String)>,
+    pub ffmpeg_downloading: bool,
+    pub ffmpeg_progress: Option<std::sync::Arc<crate::video::FfmpegDownloadState>>,
+    pub ffmpeg_error: Option<String>,
     stream_retry_for: Option<String>,
     stream_retry_count: u8,
     radio_fetching_for: Option<String>,
@@ -216,6 +219,8 @@ impl App {
             ..Default::default()
         });
 
+        crate::video::set_tools_dir(paths.bin_dir.clone());
+
         let mut app = Self {
             paths,
             db,
@@ -295,6 +300,9 @@ impl App {
             video_frame: None,
             video_loading: false,
             video_url_cache: None,
+            ffmpeg_downloading: false,
+            ffmpeg_progress: None,
+            ffmpeg_error: None,
             stream_retry_for: None,
             stream_retry_count: 0,
             radio_fetching_for: None,
@@ -504,6 +512,7 @@ impl App {
                 || is_buffering_visible
                 || in_motion_settings
                 || self.video_player.is_some()
+                || self.ffmpeg_downloading
                 || (is_playing
                     && has_live_visuals
                     && (self.settings.visualizer_bars_enabled
@@ -1473,11 +1482,55 @@ impl App {
                         if let Some(vp) = crate::video::VideoPlayer::spawn(video_id, url, start_ms) {
                             self.video_player = Some(vp);
                         } else {
-                            self.show_toast("FFmpeg not found — playing audio only".into());
+                            self.popover = ActivePopover::FfmpegMissing;
+                            self.anim.trigger_popover_enter(self.settings.animations_enabled);
                         }
                     }
                     Err(e) => {
                         warn!("Video URL resolve failed for {video_id}: {e}");
+                    }
+                }
+                Task::none()
+            }
+            Message::StartFfmpegDownload => {
+                if self.ffmpeg_downloading {
+                    return Task::none();
+                }
+                self.ffmpeg_downloading = true;
+                self.ffmpeg_error = None;
+                let progress = std::sync::Arc::new(crate::video::FfmpegDownloadState::default());
+                self.ffmpeg_progress = Some(progress.clone());
+                let http = self.client.http().clone();
+                let dest_dir = self.paths.bin_dir.clone();
+                Task::perform(
+                    crate::video::download_ffmpeg(http, dest_dir, progress),
+                    Message::FfmpegDownloadFinished,
+                )
+            }
+            Message::FfmpegDownloadFinished(result) => {
+                self.ffmpeg_downloading = false;
+                self.ffmpeg_progress = None;
+                match result {
+                    Ok(path) => {
+                        tracing::info!("FFmpeg downloaded to {}", path.display());
+                        self.ffmpeg_error = None;
+                        if self.popover == ActivePopover::FfmpegMissing {
+                            self.popover = ActivePopover::None;
+                        }
+                        self.show_toast("FFmpeg installed — starting video…".into());
+                        if let Some(t) = self.queue.current.clone() {
+                            if t.video_type == MusicVideoType::OmvVideo {
+                                return self.start_video_at(t.video_id, self.position_ms);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!("FFmpeg download failed: {e}");
+                        self.ffmpeg_error = Some(e);
+                        if self.popover != ActivePopover::FfmpegMissing {
+                            self.popover = ActivePopover::FfmpegMissing;
+                            self.anim.trigger_popover_enter(self.settings.animations_enabled);
+                        }
                     }
                 }
                 Task::none()
@@ -2966,6 +3019,12 @@ impl App {
 
     fn start_video_at(&mut self, video_id: String, start_ms: u64) -> Task<Message> {
         self.video_player = None;
+        if crate::video::VideoPlayer::find_ffmpeg().is_none() {
+            self.video_loading = false;
+            self.popover = ActivePopover::FfmpegMissing;
+            self.anim.trigger_popover_enter(self.settings.animations_enabled);
+            return Task::none();
+        }
         if let Some((cached_id, cached_url)) = &self.video_url_cache {
             if cached_id == &video_id {
                 if let Some(vp) =

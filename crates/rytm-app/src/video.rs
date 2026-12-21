@@ -1,14 +1,192 @@
 use std::io::Read;
 use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
 };
 use std::thread;
 use tracing::{info, warn};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const FFMPEG_DOWNLOAD_URL: &str =
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+
+static TOOLS_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_tools_dir(dir: PathBuf) {
+    let _ = TOOLS_DIR.set(dir);
+}
+
+#[derive(Debug, Default)]
+pub struct FfmpegDownloadState {
+    /// 0 = downloading, 1 = extracting
+    pub phase: AtomicU8,
+    pub downloaded_bytes: AtomicU64,
+    pub total_bytes: AtomicU64,
+}
+
+impl FfmpegDownloadState {
+    pub fn progress_fraction(&self) -> f32 {
+        let total = self.total_bytes.load(Ordering::Relaxed);
+        let done = self.downloaded_bytes.load(Ordering::Relaxed);
+        if self.phase.load(Ordering::Relaxed) >= 1 {
+            return 1.0;
+        }
+        if total == 0 {
+            return 0.0;
+        }
+        (done as f64 / total as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn status_label(&self) -> String {
+        if self.phase.load(Ordering::Relaxed) >= 1 {
+            return "Extracting ffmpeg.exe…".to_string();
+        }
+        let done = self.downloaded_bytes.load(Ordering::Relaxed);
+        let total = self.total_bytes.load(Ordering::Relaxed);
+        let done_mb = done as f64 / (1024.0 * 1024.0);
+        if total > 0 {
+            let total_mb = total as f64 / (1024.0 * 1024.0);
+            let pct = ((done as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+            format!("Downloading… {pct:.0}% ({done_mb:.1} / {total_mb:.1} MB)")
+        } else {
+            format!("Downloading… {done_mb:.1} MB")
+        }
+    }
+}
+
+fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, target_name) {
+                return Some(found);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(target_name))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+pub async fn download_ffmpeg(
+    client: reqwest::Client,
+    dest_dir: PathBuf,
+    progress: Arc<FfmpegDownloadState>,
+) -> Result<PathBuf, String> {
+    use tokio::io::AsyncWriteExt;
+
+    tokio::fs::create_dir_all(&dest_dir)
+        .await
+        .map_err(|e| format!("Failed to create tools directory: {e}"))?;
+
+    let zip_path = dest_dir.join("ffmpeg-download.zip");
+    let extract_dir = dest_dir.join("ffmpeg-extract");
+    let final_exe = dest_dir.join("ffmpeg.exe");
+
+    let mut resp = client
+        .get(FFMPEG_DOWNLOAD_URL)
+        .send()
+        .await
+        .map_err(|e| format!("Download request failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("Server returned HTTP {}", resp.status()));
+    }
+
+    if let Some(len) = resp.content_length() {
+        progress.total_bytes.store(len, Ordering::Relaxed);
+    }
+
+    let mut file = tokio::fs::File::create(&zip_path)
+        .await
+        .map_err(|e| format!("Failed to create temp zip: {e}"))?;
+
+    let mut downloaded = 0u64;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Download interrupted: {e}"))?
+    {
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Failed to write download: {e}"))?;
+        downloaded += chunk.len() as u64;
+        progress
+            .downloaded_bytes
+            .store(downloaded, Ordering::Relaxed);
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("Failed to flush download: {e}"))?;
+    drop(file);
+
+    progress.phase.store(1, Ordering::Relaxed);
+
+    let zip_for_extract = zip_path.clone();
+    let extract_for_task = extract_dir.clone();
+    let final_for_task = final_exe.clone();
+    tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let _ = std::fs::remove_dir_all(&extract_for_task);
+        std::fs::create_dir_all(&extract_for_task)
+            .map_err(|e| format!("Failed to prepare extraction folder: {e}"))?;
+
+        let tar_ok = Command::new("tar")
+            .args([
+                "-xf",
+                &zip_for_extract.to_string_lossy(),
+                "-C",
+                &extract_for_task.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+
+        if !tar_ok {
+            let ps_cmd = format!(
+                "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+                zip_for_extract.to_string_lossy().replace('\'', "''"),
+                extract_for_task.to_string_lossy().replace('\'', "''"),
+            );
+            let ps_ok = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps_cmd])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ps_ok {
+                return Err("Failed to extract FFmpeg archive".to_string());
+            }
+        }
+
+        let found = find_file_recursive(&extract_for_task, "ffmpeg.exe")
+            .ok_or_else(|| "ffmpeg.exe was not found inside the downloaded archive".to_string())?;
+
+        if final_for_task.exists() {
+            let _ = std::fs::remove_file(&final_for_task);
+        }
+        if std::fs::rename(&found, &final_for_task).is_err() {
+            std::fs::copy(&found, &final_for_task)
+                .map_err(|e| format!("Failed to install ffmpeg.exe: {e}"))?;
+        }
+
+        let _ = std::fs::remove_file(&zip_for_extract);
+        let _ = std::fs::remove_dir_all(&extract_for_task);
+        Ok(final_for_task)
+    })
+    .await
+    .map_err(|e| format!("Extraction task failed: {e}"))?
+}
 /// Crisp 16:9 music-video preview resolution (fits Now Playing & Zen smoothly at tiny CPU cost).
 const VIDEO_W: u32 = 512;
 const VIDEO_H: u32 = 288;
@@ -32,8 +210,15 @@ pub struct VideoPlayer {
 }
 
 impl VideoPlayer {
-    /// Checks whether `ffmpeg` is available on `PATH` or via standard WinGet link.
+    /// Checks whether `ffmpeg` is available in RustyYTMusic's managed tools dir,
+    /// on `PATH`, or via the standard WinGet link.
     pub fn find_ffmpeg() -> Option<String> {
+        if let Some(dir) = TOOLS_DIR.get() {
+            let managed = dir.join("ffmpeg.exe");
+            if managed.exists() {
+                return Some(managed.to_string_lossy().into_owned());
+            }
+        }
         if let Ok(st) = Command::new("ffmpeg")
             .arg("-version")
             .creation_flags(CREATE_NO_WINDOW)

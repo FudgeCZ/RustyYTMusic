@@ -87,6 +87,7 @@ pub enum ActivePopover {
     SleepTimer,
     AuthModal,
     CreateLocalPlaylist,
+    FfmpegMissing,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +211,8 @@ pub enum Message {
         start_ms: u64,
         result: Result<String, String>,
     },
+    StartFfmpegDownload,
+    FfmpegDownloadFinished(Result<PathBuf, String>),
     RadioLoaded {
         for_video_id: String,
         tracks: Vec<Track>,
