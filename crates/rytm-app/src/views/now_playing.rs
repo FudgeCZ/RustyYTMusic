@@ -161,18 +161,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
         });
 
         let (frame_w, frame_h) = if is_video && app.video_frame.is_some() {
-            (464.0_f32, 261.0_f32)
+            (640.0_f32, 360.0_f32)
         } else {
             (420.0_f32, 420.0_f32)
         };
-        let art_size = frame_w.min(frame_h);
+        let stage_content_w = if is_video && app.video_frame.is_some() {
+            frame_w
+        } else {
+            420.0
+        };
         let art_widget: Element<'_, Message> = if is_video {
             if let Some(vf) = &app.video_frame {
                 image(vf.clone())
                     .width(frame_w)
                     .height(frame_h)
                     .border_radius(pal.art_radius.max(12.0))
-                    .content_fit(ContentFit::Cover)
+                    .content_fit(ContentFit::Contain)
                     .into()
             } else {
                 let bg_thumb: Element<'_, Message> = track
@@ -264,29 +268,35 @@ pub fn view(app: &App) -> Element<'_, Message> {
         });
 
         let art_stage: Element<'_, Message> = if app.settings.bass_reactive_glow_enabled {
-            let aura_size = art_size + 96.0;
+            let aura_w = frame_w + 80.0;
+            let aura_h = if is_video && app.video_frame.is_some() {
+                frame_h + 44.0
+            } else {
+                frame_h + 96.0
+            };
+            let aura_tex_size = frame_h + 96.0;
             stack![
                 container(
                     BassAura::new(
                         pal.m3.primary,
-                        aura_size,
+                        aura_tex_size,
                         app.anim.bass_energy,
                         app.settings.bass_reactive_intensity,
                     )
                     .view(),
                 )
-                .width(aura_size)
-                .height(aura_size)
+                .width(aura_w)
+                .height(aura_h)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center),
                 container(art_frame)
-                    .width(aura_size)
-                    .height(aura_size)
+                    .width(aura_w)
+                    .height(aura_h)
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center),
             ]
-            .width(aura_size)
-            .height(aura_size)
+            .width(aura_w)
+            .height(aura_h)
             .into()
         } else {
             art_frame.into()
@@ -329,7 +339,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .padding([6, 8]),
         ]
         .align_y(Alignment::Center)
-        .width(Length::Fixed(420.0));
+        .width(Length::Fixed(stage_content_w));
 
         let track_lift = (1.0 - app.anim.eased_track_change()) * 20.0;
         let mut left_stack = column![
@@ -338,7 +348,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
             art_stage,
             meta_row
         ]
-            .spacing(if app.settings.bass_reactive_glow_enabled { 0 } else { 12 })
+            .spacing(if app.settings.bass_reactive_glow_enabled {
+                if is_video && app.video_frame.is_some() { 6 } else { 0 }
+            } else {
+                12
+            })
             .align_x(Alignment::Center)
             .width(Length::FillPortion(6));
 
@@ -354,7 +368,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     app.spectrum_peaks,
                     viz_accent,
                     is_playing,
-                    420.0,
+                    stage_content_w,
                     app.settings.visualizer_height.clamp(20, 76) as f32,
                 )
                 .with_config(
@@ -1590,18 +1604,24 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
         .unwrap_or(false)
         && app.video_frame.is_some();
     let (art_w, art_h) = if zen_is_video {
-        (448.0_f32, 252.0_f32)
+        (640.0_f32, 360.0_f32)
     } else {
         (248.0_f32, 248.0_f32)
     };
-    let aura_size = art_w.max(art_h) + 96.0;
+    let aura_w = art_w + 80.0;
+    let aura_h = if zen_is_video {
+        art_h + 52.0
+    } else {
+        art_h + 96.0
+    };
+    let aura_tex_size = art_h + 96.0;
     let art_content: Element<'_, Message> = if zen_is_video {
         if let Some(vf) = &app.video_frame {
             image(vf.clone())
                 .width(art_w)
                 .height(art_h)
                 .border_radius(16.0)
-                .content_fit(ContentFit::Cover)
+                .content_fit(ContentFit::Contain)
                 .into()
         } else {
             space::horizontal().width(art_w).into()
@@ -1644,7 +1664,7 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
         container(
             BassAura::new(
                 pal.m3.primary,
-                aura_size,
+                aura_tex_size,
                 app.anim.bass_energy,
                 if app.settings.bass_reactive_glow_enabled {
                     (app.settings.bass_reactive_intensity * 1.2).min(1.0)
@@ -1654,18 +1674,18 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
             )
             .view(),
         )
-        .width(aura_size)
-        .height(aura_size)
+        .width(aura_w)
+        .height(aura_h)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center),
         container(framed_art)
-            .width(aura_size)
-            .height(aura_size)
+            .width(aura_w)
+            .height(aura_h)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
     ]
-    .width(aura_size)
-    .height(aura_size);
+    .width(aura_w)
+    .height(aura_h);
 
     let (title, artist) = if let Some(t) = &app.queue.current {
         (t.title.clone(), t.artist_display())
