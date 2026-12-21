@@ -9,7 +9,7 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -107,6 +107,7 @@ pub enum AudioEvent {
         video_id: String,
         position_ms: u64,
         duration_ms: u64,
+        buffer_ratio: f32,
     },
     /// Fired when active track smoothly transitioned into the preloaded next deck
     TransitionedToPreloaded {
@@ -143,6 +144,7 @@ struct Deck {
     interleaved_scratch: Vec<f32>,
     eof: bool,
     stream_error: Option<String>,
+    buffer_ratio: Arc<AtomicU32>,
     decoded_frames: u64,
     /// Fractional sample phase for resampling + playback speed
     resample_phase: f64,
@@ -156,12 +158,14 @@ impl Deck {
         let loudness_db = spec.loudness_db();
         let duration_hint_ms = spec.duration_hint_ms();
 
+        let buffer_ratio = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
         let (media_source, ext_hint, probing_flag): (
             Box<dyn MediaSource>,
             &'static str,
             Option<Arc<AtomicBool>>,
         ) = match spec {
             AudioSourceSpec::LocalFile { path, .. } => {
+                buffer_ratio.store(1.0_f32.to_bits(), Ordering::Relaxed);
                 let ext = match path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -190,6 +194,7 @@ impl Deck {
                 final_cache_path,
                 ..
             } => {
+                buffer_ratio.store(0.0_f32.to_bits(), Ordering::Relaxed);
                 let tx_clone = event_tx.clone();
                 let src = StreamingHttpSource::open(
                     url,
@@ -197,6 +202,7 @@ impl Deck {
                     user_agent,
                     temp_path,
                     final_cache_path,
+                    buffer_ratio.clone(),
                     Some(Box::new(move |path, size_bytes| {
                         let _ = tx_clone.send(AudioEvent::StreamCached {
                             video_id: vid,
@@ -258,6 +264,7 @@ impl Deck {
             interleaved_scratch: Vec::with_capacity(8192),
             eof: false,
             stream_error: None,
+            buffer_ratio,
             decoded_frames: 0,
             resample_phase: 0.0,
             last_l: 0.0,
@@ -292,6 +299,10 @@ impl Deck {
         let queued_frames = (self.pcm_queue.len() / 2) as u64;
         let played = self.decoded_frames.saturating_sub(queued_frames);
         (played * 1000) / self.sample_rate.max(1) as u64
+    }
+
+    fn buffer_ratio(&self) -> f32 {
+        f32::from_bits(self.buffer_ratio.load(Ordering::Relaxed)).clamp(0.0, 1.0)
     }
 
     fn remaining_ms(&self) -> u64 {
@@ -546,6 +557,7 @@ fn run_audio_thread(
                             let vid = deck.video_id.clone();
                             let dur = deck.duration_ms;
                             let pos = deck.position_ms();
+                            let buf = deck.buffer_ratio();
                             active_deck = Some(deck);
                             state = PlaybackState::Playing;
                             playing_flag.store(true, Ordering::Relaxed);
@@ -554,6 +566,7 @@ fn run_audio_thread(
                                 video_id: vid,
                                 position_ms: pos,
                                 duration_ms: dur,
+                                buffer_ratio: buf,
                             });
                         }
                         Err(e) => {
@@ -603,6 +616,7 @@ fn run_audio_thread(
                             video_id: deck.video_id.clone(),
                             position_ms: ms,
                             duration_ms: deck.duration_ms,
+                            buffer_ratio: deck.buffer_ratio(),
                         });
                     }
                 }
@@ -729,6 +743,7 @@ fn run_audio_thread(
                         video_id: deck.video_id.clone(),
                         position_ms: deck.position_ms(),
                         duration_ms: deck.duration_ms,
+                        buffer_ratio: deck.buffer_ratio(),
                     });
                 }
             }

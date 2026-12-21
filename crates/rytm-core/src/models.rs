@@ -610,6 +610,60 @@ impl VisualizerColorMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MotionPreset {
+    Crisp,
+    #[default]
+    Snappy,
+    Lush,
+}
+
+impl MotionPreset {
+    pub fn all() -> &'static [Self] {
+        &[Self::Crisp, Self::Snappy, Self::Lush]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Crisp => "Crisp",
+            Self::Snappy => "Snappy",
+            Self::Lush => "Lush",
+        }
+    }
+
+    pub fn speed_mult(self) -> f32 {
+        match self {
+            Self::Crisp => 1.45,
+            Self::Snappy => 1.0,
+            Self::Lush => 0.68,
+        }
+    }
+
+    pub fn slide_px(self) -> f32 {
+        match self {
+            Self::Crisp => 56.0,
+            Self::Snappy => 104.0,
+            Self::Lush => 152.0,
+        }
+    }
+
+    pub fn route_slide_px(self) -> f32 {
+        match self {
+            Self::Crisp => 14.0,
+            Self::Snappy => 24.0,
+            Self::Lush => 38.0,
+        }
+    }
+
+    pub fn lyrics_omega_mult(self) -> f32 {
+        match self {
+            Self::Crisp => 1.28,
+            Self::Snappy => 1.0,
+            Self::Lush => 0.78,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -645,6 +699,7 @@ pub struct AppSettings {
     // Animations, Visualizer & Smooth Scrolling
     pub animations_enabled: bool,
     pub animation_speed: f32,
+    pub motion_preset: MotionPreset,
     pub ambient_color_crossfade: bool,
     pub album_art_breathing: bool,
     pub visualizer_bars_enabled: bool,
@@ -739,6 +794,7 @@ impl Default for AppSettings {
 
             animations_enabled: true,
             animation_speed: 1.0,
+            motion_preset: MotionPreset::Snappy,
             ambient_color_crossfade: true,
             album_art_breathing: false,
             visualizer_bars_enabled: true,

@@ -8,7 +8,7 @@ use crate::theme::{self, Palette, TEXT_PRIMARY, extract_dominant_color, parse_he
 use crate::updater::{AutoUpdateResult, ReadyUpdate};
 use crate::views;
 use iced::keyboard::{self, Key, Modifiers, key::Named};
-use iced::widget::{button, column, container, image, operation, row, scrollable, stack, text};
+use iced::widget::{button, column, container, image, operation, row, scrollable, space, stack, text};
 use iced::{Alignment, Background, Color, Element, Event, Length, Size, Subscription, Task, Theme, window};
 use rytm_audio::{
     AudioCommand, AudioEngine, AudioEvent, AudioSourceSpec, PlaybackState, SPECTRUM_BANDS,
@@ -479,15 +479,22 @@ impl App {
             || self.now_playing_open
             || self.mini_window_id.is_some()
             || self.settings.visualizer_show_in_player_bar;
+        let is_buffering_visible = self.anim.buffer_target_ratio > 0.01
+            && self.anim.buffer_target_ratio < 0.995;
+        let in_motion_settings = !self.now_playing_open
+            && self.route == Route::Settings
+            && self.settings_cat == SettingsCategory::Animations;
 
-        // Native VSync (`window::frames()`) ONLY during active slide/spring/color transitions.
+        // Native VSync (`window::frames()`) ONLY during active transitions (sheet slide, route fade, spring lyrics, heart/play bounce).
         let needs_vsync = self.settings.animations_enabled && self.anim.is_transitioning();
-        // Steady-state audio visualizer, mesh drift & shimmer run at a crisp 30 fps (never 144/240 Hz!)
-        // and drop to 0 fps when paused/stopped or when no live visual surface is visible.
+        // Steady-state audio visualizer, mesh drift, buffer shimmer, settings demo & shimmer run at a crisp 30 fps
+        // and drop to 0 fps when paused/stopped or idle!
         let needs_live_30fps = self.settings.animations_enabled
             && !needs_vsync
             && (has_live_peaks
                 || has_shimmer
+                || is_buffering_visible
+                || in_motion_settings
                 || (is_playing
                     && has_live_visuals
                     && (self.settings.visualizer_bars_enabled
@@ -527,6 +534,7 @@ impl App {
                 self.anim.step(
                     dt,
                     self.settings.animation_speed,
+                    self.settings.motion_preset,
                     self.settings.animations_enabled,
                     self.settings.ambient_color_crossfade,
                     self.playback_state == PlaybackState::Playing,
@@ -570,7 +578,10 @@ impl App {
                 if self.anim.now_playing_target == 0.0 && self.anim.now_playing_open_t <= 0.004 {
                     self.now_playing_open = false;
                 }
-                if was_lyrics_scrolling || self.anim.lyrics_scroll_active {
+                if was_lyrics_scrolling
+                    || self.anim.lyrics_scroll_active
+                    || self.anim.lyrics_settle_frames > 0
+                {
                     let np_lyrics = self.now_playing_open && self.np_tab == NowPlayingTab::Lyrics;
                     let full_lyrics = !self.now_playing_open && self.route == Route::LyricsFull;
                     if np_lyrics || full_lyrics {
@@ -686,6 +697,8 @@ impl App {
                     self.nav_back.push(self.route.clone());
                     self.nav_forward.clear();
                     self.route = target.clone();
+                    self.last_anim_instant = Instant::now();
+                    self.anim.trigger_route_enter(self.settings.animations_enabled);
                 }
                 self.context_menu = None;
                 match target {
@@ -744,6 +757,8 @@ impl App {
                 if let Some(prev) = self.nav_back.pop() {
                     self.nav_forward.push(self.route.clone());
                     self.route = prev;
+                    self.last_anim_instant = Instant::now();
+                    self.anim.trigger_route_enter(self.settings.animations_enabled);
                 }
                 Task::none()
             }
@@ -751,6 +766,8 @@ impl App {
                 if let Some(next) = self.nav_forward.pop() {
                     self.nav_back.push(self.route.clone());
                     self.route = next;
+                    self.last_anim_instant = Instant::now();
+                    self.anim.trigger_route_enter(self.settings.animations_enabled);
                 }
                 Task::none()
             }
@@ -1239,6 +1256,8 @@ impl App {
                 self.start_current_track(0)
             }
             Message::TogglePlayPause => {
+                self.last_anim_instant = Instant::now();
+                self.anim.trigger_play_pulse(self.settings.animations_enabled);
                 match self.playback_state {
                     PlaybackState::Playing => self.audio.send(AudioCommand::Pause),
                     PlaybackState::Paused => self.audio.send(AudioCommand::Resume),
@@ -1675,6 +1694,8 @@ impl App {
             // ---- Likes, Pins, Local Playlists & Offline Downloads ----
             Message::ToggleLike(track) => {
                 self.context_menu = None;
+                self.last_anim_instant = Instant::now();
+                self.anim.trigger_like_pulse(self.settings.animations_enabled);
                 let new_status = if track.like_status == LikeStatus::Liked {
                     LikeStatus::Indifferent
                 } else {
@@ -1809,14 +1830,23 @@ impl App {
             // ---- Context Menu & Popovers ----
             Message::OpenContextMenu(target) => {
                 self.context_menu = Some(target);
+                self.last_anim_instant = Instant::now();
+                self.anim.trigger_popover_enter(self.settings.animations_enabled);
                 Task::none()
             }
             Message::CloseContextMenu => {
                 self.context_menu = None;
+                self.anim.popover_t = 0.0;
                 Task::none()
             }
             Message::SetPopover(p) => {
                 self.context_menu = None;
+                if p != ActivePopover::None && p != self.popover {
+                    self.last_anim_instant = Instant::now();
+                    self.anim.trigger_popover_enter(self.settings.animations_enabled);
+                } else if p == ActivePopover::None {
+                    self.anim.popover_t = 0.0;
+                }
                 self.popover = p;
                 Task::none()
             }
@@ -2011,6 +2041,16 @@ impl App {
             Message::SetAnimationSpeed(sp) => {
                 self.settings.animation_speed = sp.clamp(0.5, 2.0);
                 let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::SetMotionPreset(preset) => {
+                self.settings.motion_preset = preset;
+                self.anim.demo_t = 0.0;
+                let _ = self.db.save_settings(&self.settings);
+                Task::none()
+            }
+            Message::ReplayMotionDemo => {
+                self.anim.demo_t = 0.0;
                 Task::none()
             }
             Message::ToggleAmbientCrossfade(on) => {
@@ -2498,6 +2538,7 @@ impl App {
             }
             Message::DismissToast => {
                 self.toast = None;
+                self.anim.toast_t = 0.0;
                 Task::none()
             }
         }
@@ -2524,15 +2565,63 @@ impl App {
             Route::Settings => views::settings::view(self),
         };
 
-        // Super-clean 2-column Spotify/YTMusic shell: slim sidebar + full-bleed center view (NO right panel!)
+        // Super-clean 2-column Spotify/YTMusic shell: slim sidebar + full-bleed center view.
+        // Always keep `main_view` mounted underneath while Now Playing slides up/down smoothly!
+        let route_eased = self.anim.eased_route_enter();
+        let route_lift = (1.0 - route_eased) * self.settings.motion_preset.route_slide_px();
+        let route_fade_a = (1.0 - route_eased).powi(2) * 0.42;
+
+        let main_panel = container(
+            stack![
+                if route_lift > 0.5 {
+                    Element::from(
+                        column![
+                            space::vertical().height(Length::Fixed(route_lift)),
+                            main_view,
+                        ]
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                    )
+                } else {
+                    main_view
+                },
+                if route_fade_a > 0.006 {
+                    Element::from(
+                        container(space::horizontal())
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(Color::from_rgba(
+                                    0.05,
+                                    0.05,
+                                    0.07,
+                                    route_fade_a,
+                                ))),
+                                ..Default::default()
+                            }),
+                    )
+                } else {
+                    Element::from(space::horizontal().width(0))
+                },
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .style(theme::shell_panel_style(pal))
+        .clip(true)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
         let center_pane: Element<'_, Message> = if self.now_playing_open {
-            views::now_playing::view(self)
+            stack![
+                main_panel,
+                views::now_playing::view(self),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
         } else {
-            container(main_view)
-                .style(theme::shell_panel_style(pal))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+            main_panel.into()
         };
 
         let body_row = row![views::sidebar::view(self), center_pane]
@@ -2568,6 +2657,7 @@ impl App {
         }
 
         if let Some((msg, _)) = &self.toast {
+            let toast_lift = (1.0 - self.anim.eased_toast()) * 28.0;
             let toast_pill = container(
                 button(text(msg.as_str()).size(12).color(TEXT_PRIMARY))
                     .on_press(Message::DismissToast)
@@ -2585,7 +2675,7 @@ impl App {
                     .padding(iced::Padding {
                         top: 0.0,
                         right: 0.0,
-                        bottom: 98.0,
+                        bottom: (98.0 - toast_lift).max(40.0),
                         left: 0.0,
                     }),
             );
@@ -2599,6 +2689,8 @@ impl App {
     fn show_toast(&mut self, msg: String) {
         info!("Toast: {msg}");
         self.toast = Some((msg, Instant::now() + Duration::from_secs(4)));
+        self.last_anim_instant = Instant::now();
+        self.anim.trigger_toast_enter(self.settings.animations_enabled);
     }
 
     fn check_updates_task(paths_root: std::path::PathBuf) -> Task<Message> {
@@ -2712,6 +2804,7 @@ impl App {
         self.preloaded_video_id = None;
         self.stream_retry_for = Some(track.video_id.clone());
         self.stream_retry_count = 0;
+        self.anim.trigger_track_change(self.settings.animations_enabled);
         self.lyrics_offset_ms = self.db.get_lyrics_offset(&track.video_id);
         self.last_scrolled_lyric_key = None;
         self.lyrics_content_h = 0.0;
@@ -2933,9 +3026,11 @@ impl App {
                 AudioEvent::Position {
                     position_ms,
                     duration_ms,
+                    buffer_ratio,
                     ..
                 } => {
                     self.position_ms = position_ms;
+                    self.anim.buffer_target_ratio = buffer_ratio.clamp(0.0, 1.0);
                     if duration_ms > 0 {
                         self.duration_ms = duration_ms;
                         if let Some(cur) = self.queue.current.as_mut() {
@@ -2983,6 +3078,7 @@ impl App {
                     self.preloaded_video_id = None;
                     self.stream_retry_for = Some(video_id.clone());
                     self.stream_retry_count = 0;
+                    self.anim.trigger_track_change(self.settings.animations_enabled);
                     self.position_ms = 0;
                     if let Some(cur) = self.queue.current.clone() {
                         if cur.video_id == video_id {

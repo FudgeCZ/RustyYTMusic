@@ -420,11 +420,49 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .spacing(12),
         ));
 
+        let mut motion_row = row![
+            text("Motion Feel").size(13).color(TEXT_SECONDARY),
+            space::horizontal(),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for mp in rytm_core::MotionPreset::all() {
+            motion_row = motion_row.push(pill_choice(
+                pal.accent,
+                s.motion_preset == *mp,
+                mp.label(),
+                Message::SetMotionPreset(*mp),
+            ));
+        }
+        motion_row = motion_row.push(
+            button(text("Replay").size(11).font(theme::font_medium()))
+                .on_press(Message::ReplayMotionDemo)
+                .style(theme::pill_button_style(false, pal.m3.primary))
+                .padding([5, 11]),
+        );
+
+        let motion_preview_box = container(
+            crate::widgets::MotionPreview::new(s.motion_preset, pal.m3.primary, app.anim.demo_t).view(),
+        )
+        .width(Length::Fill)
+        .padding([10, 12])
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.24))),
+            border: iced::Border {
+                color: iced::Color::from_rgba(1.0, 1.0, 1.0, 0.07),
+                width: 1.0,
+                radius: iced::border::Radius::from(12.0),
+            },
+            ..Default::default()
+        });
+
         body = body.push(section_card(
             pal,
             "Animations & Smooth Scrolling",
             column![
                 setting_toggle(pal.accent, "Enable smooth UI animations (disable to Reduce Motion)", s.animations_enabled, Message::ToggleAnimationsEnabled),
+                motion_row,
+                motion_preview_box,
                 setting_slider(
                     pal.accent,
                     format!("Animation Speed ({:.1}×)", s.animation_speed),

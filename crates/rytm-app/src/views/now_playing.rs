@@ -223,6 +223,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         };
 
         let liked = track.like_status == LikeStatus::Liked;
+        let heart_sz = 19.0 + (app.anim.like_pulse_t * std::f32::consts::PI).sin().max(0.0) * 5.0;
         let is_offline = app.is_track_offline(&track.video_id);
         let meta_row = row![
             column![
@@ -241,9 +242,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .clip(true)
             .width(Length::Fill),
             button(if liked {
-                icons::heart_filled(19.0, pal.accent)
+                icons::heart_filled(heart_sz, pal.accent)
             } else {
-                icons::heart(19.0, TEXT_SECONDARY)
+                icons::heart(heart_sz, TEXT_SECONDARY)
             })
             .on_press(Message::ToggleLike(track.clone()))
             .style(theme::ghost_button_style)
@@ -260,7 +261,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center)
         .width(Length::Fixed(420.0));
 
-        let mut left_stack = column![song_video_pill, art_stage, meta_row]
+        let track_lift = (1.0 - app.anim.eased_track_change()) * 20.0;
+        let mut left_stack = column![
+            space::vertical().height(Length::Fixed(track_lift)),
+            song_video_pill,
+            art_stage,
+            meta_row
+        ]
             .spacing(if app.settings.bass_reactive_glow_enabled { 0 } else { 12 })
             .align_x(Alignment::Center)
             .width(Length::FillPortion(6));
@@ -431,9 +438,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .height(Length::Fill)
     .width(Length::Fill);
 
-    // Subtle vertical slide offset during open/close animation!
+    // Silky sheet open/close slide scaled by the selected Motion Preset (mounted over main_view!)
     let eased = app.anim.eased_np_open();
-    let top_offset = (1.0 - eased) * 48.0;
+    let slide_px = app.settings.motion_preset.slide_px();
+    let top_offset = (1.0 - eased) * slide_px;
+    let fade_cover_a = (1.0 - eased).powi(2) * 0.65;
 
     let foreground = container(
         column![
@@ -470,7 +479,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         space::horizontal().into()
     };
 
-    if let Some(h) = blurred_handle {
+    let sheet_content: Element<'_, Message> = if let Some(h) = blurred_handle {
         container(
             stack![
                 image(h)
@@ -499,6 +508,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         ..Default::default()
                     }),
                 foreground,
+                container(space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(0.04, 0.04, 0.06, fade_cover_a))),
+                        ..Default::default()
+                    }),
             ]
             .width(Length::Fill)
             .height(Length::Fill),
@@ -519,6 +535,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
             stack![
                 mesh_layer,
                 foreground,
+                container(space::horizontal())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(Color::from_rgba(0.04, 0.04, 0.06, fade_cover_a))),
+                        ..Default::default()
+                    }),
             ]
             .width(Length::Fill)
             .height(Length::Fill),
@@ -535,6 +558,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
             ..Default::default()
         })
         .into()
+    };
+
+    if top_offset > 0.5 {
+        column![
+            space::vertical().height(Length::Fixed(top_offset)),
+            sheet_content,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    } else {
+        sheet_content
     }
 }
 
@@ -1656,6 +1691,7 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
             .color(Color::from_rgba(1.0, 1.0, 1.0, 0.65)),
         crate::widgets::SeekBar::new(progress, pal.m3.primary, 14.0, Message::SeekRatio)
             .with_duration(if app.settings.show_seekbar_tooltip { app.duration_ms } else { 0 })
+            .with_buffered(app.anim.buffer_display_ratio, app.anim.phase, is_playing)
             .view(),
         text(format_duration_ms(app.duration_ms))
             .size(11.5)

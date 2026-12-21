@@ -9,16 +9,37 @@ use iced::{Alignment, Background, Color, Element, Length};
 use rytm_core::{EqSettings, LikeStatus};
 
 pub fn overlay_view(app: &App) -> Option<Element<'_, Message>> {
-    if let Some(target) = &app.context_menu {
-        return Some(context_menu_overlay(app, target));
-    }
-    match app.popover {
-        ActivePopover::None => None,
-        ActivePopover::AudioDsp => Some(audio_dsp_popover(app)),
-        ActivePopover::SleepTimer => Some(sleep_timer_popover(app)),
-        ActivePopover::AuthModal => Some(auth_modal(app)),
-        ActivePopover::CreateLocalPlaylist => Some(create_local_playlist_modal(app)),
-    }
+    let t = app.anim.eased_popover();
+    let lift = (1.0 - t) * 26.0;
+    let backdrop_a = 0.58 * t.clamp(0.15, 1.0);
+    let inner = if let Some(target) = &app.context_menu {
+        context_menu_overlay(app, target)
+    } else {
+        match app.popover {
+            ActivePopover::None => return None,
+            ActivePopover::AudioDsp => audio_dsp_popover(app),
+            ActivePopover::SleepTimer => sleep_timer_popover(app),
+            ActivePopover::AuthModal => auth_modal(app),
+            ActivePopover::CreateLocalPlaylist => create_local_playlist_modal(app),
+        }
+    };
+    Some(
+        container(
+            column![
+                space::vertical().height(Length::Fixed(lift)),
+                inner,
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, backdrop_a * 0.28))),
+            ..Default::default()
+        })
+        .into(),
+    )
 }
 
 fn modal_close_btn<'a>(msg: Message) -> Element<'a, Message> {

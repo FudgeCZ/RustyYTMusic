@@ -4,10 +4,16 @@ use iced::widget::canvas::{self, Canvas, Geometry, Path, Stroke, Text};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 use rytm_core::format_duration_ms;
 
-/// Interactive Spotify-style horizontal seekbar / volume slider rendered cleanly on an Iced Canvas.
-/// Optionally displays a floating timestamp preview pill above the cursor while hovering/scrubbing.
+/// Interactive Spotify/YouTube-style horizontal seekbar rendered cleanly on an Iced Canvas.
+/// Supports:
+/// - Smooth contiguous preload/buffer bar (`0..buffered_ratio`) with animated shimmer while loading
+/// - Subtle playhead glow pulse while playing
+/// - Hover / scrub preview timestamp pill
 pub struct SeekBar<Message> {
     progress: f32, // 0.0 ..= 1.0
+    buffered: f32, // 0.0 ..= 1.0 contiguous preload bar
+    phase: f32,
+    playing: bool,
     accent: Color,
     track_bg: Color,
     height: f32,
@@ -24,8 +30,11 @@ impl<Message> SeekBar<Message> {
     ) -> Self {
         Self {
             progress: progress.clamp(0.0, 1.0),
+            buffered: 0.0,
+            phase: 0.0,
+            playing: false,
             accent,
-            track_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+            track_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
             height,
             duration_ms: None,
             on_seek: Box::new(on_seek),
@@ -36,6 +45,13 @@ impl<Message> SeekBar<Message> {
         if duration_ms > 0 {
             self.duration_ms = Some(duration_ms);
         }
+        self
+    }
+
+    pub fn with_buffered(mut self, buffered: f32, phase: f32, playing: bool) -> Self {
+        self.buffered = buffered.clamp(0.0, 1.0);
+        self.phase = phase;
+        self.playing = playing;
         self
     }
 
@@ -124,9 +140,11 @@ impl<Message> canvas::Program<Message> for SeekBar<Message> {
             self.progress
         };
 
-        let bar_h = if active { 5.0 } else { 3.5 };
+        let bar_h = if active { 5.5 } else { 3.8 };
         let y = (bounds.height - bar_h) * 0.5;
         let fill_w = (bounds.width * ratio).clamp(0.0, bounds.width);
+        let buf_ratio = self.buffered.max(ratio).clamp(0.0, 1.0);
+        let buf_w = (bounds.width * buf_ratio).clamp(0.0, bounds.width);
 
         // Background track
         let bg = Path::rounded_rectangle(
@@ -136,7 +154,32 @@ impl<Message> canvas::Program<Message> for SeekBar<Message> {
         );
         frame.fill(&bg, self.track_bg);
 
-        // Filled progress
+        // Contiguous YouTube-style preload / buffer bar
+        if buf_w > 0.5 {
+            let buf_bar = Path::rounded_rectangle(
+                Point::new(0.0, y),
+                Size::new(buf_w, bar_h),
+                (bar_h * 0.5).into(),
+            );
+            let buf_alpha = if self.buffered >= 0.995 { 0.30 } else { 0.38 };
+            frame.fill(&buf_bar, Color::from_rgba(1.0, 1.0, 1.0, buf_alpha));
+
+            // Flowing shimmer glint along the buffered edge while song is still preloading!
+            if self.buffered > 0.01 && self.buffered < 0.995 {
+                let sweep = (self.phase * 1.15).rem_euclid(1.0);
+                let shimmer_w = (bounds.width * 0.16).clamp(24.0, 90.0).min(buf_w);
+                let sx = (buf_w - shimmer_w) * sweep;
+                let shimmer = Path::rounded_rectangle(
+                    Point::new(sx, y),
+                    Size::new(shimmer_w, bar_h),
+                    (bar_h * 0.5).into(),
+                );
+                let glint = 0.22 + 0.16 * (self.phase * 4.2).sin().abs();
+                frame.fill(&shimmer, Color::from_rgba(1.0, 1.0, 1.0, glint));
+            }
+        }
+
+        // Filled playback progress
         if fill_w > 0.5 {
             let fg = Path::rounded_rectangle(
                 Point::new(0.0, y),
@@ -146,18 +189,32 @@ impl<Message> canvas::Program<Message> for SeekBar<Message> {
             frame.fill(&fg, self.accent);
         }
 
-        // Thumb knob + subtle glow halo on hover/drag
-        if active {
-            let cx = fill_w.clamp(6.0, (bounds.width - 6.0).max(6.0));
-            let halo = Path::circle(Point::new(cx, bounds.height * 0.5), 9.5);
+        // Subtle playhead breathing glow while playing (even when not hovered)
+        let cx = fill_w.clamp(6.0, (bounds.width - 6.0).max(6.0));
+        if self.playing && !active && fill_w > 2.0 {
+            let pulse = (self.phase * 3.1).sin() * 0.5 + 0.5;
+            let glow_r = 4.5 + pulse * 3.2;
+            let glow_a = 0.14 + pulse * 0.14;
             frame.fill(
-                &halo,
+                &Path::circle(Point::new(cx, bounds.height * 0.5), glow_r),
                 Color {
-                    a: 0.22,
+                    a: glow_a,
                     ..self.accent
                 },
             );
-            let knob = Path::circle(Point::new(cx, bounds.height * 0.5), 5.8);
+        }
+
+        // Thumb knob + subtle glow halo on hover/drag
+        if active {
+            let halo = Path::circle(Point::new(cx, bounds.height * 0.5), 10.0);
+            frame.fill(
+                &halo,
+                Color {
+                    a: 0.26,
+                    ..self.accent
+                },
+            );
+            let knob = Path::circle(Point::new(cx, bounds.height * 0.5), 6.0);
             frame.fill(&knob, Color::WHITE);
             frame.stroke(
                 &knob,

@@ -65,11 +65,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .padding([4, 6]);
 
         let liked = track.like_status == LikeStatus::Liked;
+        let heart_sz = 17.0 + (app.anim.like_pulse_t * std::f32::consts::PI).sin().max(0.0) * 5.0;
         let like_btn = button(
             container(if liked {
-                icons::heart_filled(17.0, pal.accent)
+                icons::heart_filled(heart_sz, pal.accent)
             } else {
-                icons::heart(17.0, TEXT_SECONDARY)
+                icons::heart(heart_sz, TEXT_SECONDARY)
             })
             .width(30)
             .height(30)
@@ -149,12 +150,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .into(),
     };
 
-    let play_btn = button(play_inner)
-        .on_press(Message::TogglePlayPause)
-        .style(theme::play_circle_button_style(pal.accent))
-        .width(36)
-        .height(36)
-        .padding(0);
+    let play_sz = 36.0 + (app.anim.play_pulse_t * std::f32::consts::PI).sin().max(0.0) * 4.5;
+    let play_btn = container(
+        button(play_inner)
+            .on_press(Message::TogglePlayPause)
+            .style(theme::play_circle_button_style(pal.accent))
+            .width(play_sz)
+            .height(play_sz)
+            .padding(0),
+    )
+    .width(41)
+    .height(41)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center);
 
     let next_btn = icon_ctrl(icons::skip_forward(16.0, TEXT_PRIMARY), Message::NextTrack);
     let repeat_icon = match app.queue.repeat {
@@ -205,6 +213,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         } else {
                             0
                         })
+                        .with_buffered(
+                            app.anim.buffer_display_ratio,
+                            app.anim.phase,
+                            app.playback_state == PlaybackState::Playing,
+                        )
                         .view(),
                     text(format_duration_ms(app.duration_ms))
                         .size(11)
@@ -400,7 +413,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .view();
         if app.settings.full_width_top_progress {
             column![
-                SeekBar::new(progress, pal.accent, 6.0, Message::SeekRatio).view(),
+                SeekBar::new(progress, pal.accent, 6.0, Message::SeekRatio)
+                    .with_buffered(
+                        app.anim.buffer_display_ratio,
+                        app.anim.phase,
+                        app.playback_state == PlaybackState::Playing,
+                    )
+                    .view(),
                 container(mini_viz).width(Length::Fill).align_x(Alignment::Center),
                 bar_row,
             ]
@@ -414,7 +433,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
     } else if app.settings.full_width_top_progress {
         column![
-            SeekBar::new(progress, pal.accent, 6.0, Message::SeekRatio).view(),
+            SeekBar::new(progress, pal.accent, 6.0, Message::SeekRatio)
+                .with_buffered(
+                    app.anim.buffer_display_ratio,
+                    app.anim.phase,
+                    app.playback_state == PlaybackState::Playing,
+                )
+                .view(),
             bar_row,
         ]
         .into()

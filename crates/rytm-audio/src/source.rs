@@ -6,7 +6,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Condvar, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use std::thread;
 use symphonia::core::io::MediaSource;
@@ -26,6 +26,28 @@ struct SharedDownload {
     chunks: Vec<ChunkState>,
     active_workers: usize,
     completed_sent: bool,
+}
+
+fn update_contiguous_buffer_ratio(
+    chunks: &[ChunkState],
+    total_len: u64,
+    ratio_atomic: &AtomicU32,
+) {
+    if total_len == 0 || chunks.is_empty() {
+        ratio_atomic.store(1.0_f32.to_bits(), Ordering::Relaxed);
+        return;
+    }
+    let mut done_prefix = 0usize;
+    for c in chunks {
+        if matches!(c, ChunkState::Done) {
+            done_prefix += 1;
+        } else {
+            break;
+        }
+    }
+    let bytes = ((done_prefix as u64) * CHUNK_SIZE).min(total_len);
+    let ratio = (bytes as f32 / total_len as f32).clamp(0.0, 1.0);
+    ratio_atomic.store(ratio.to_bits(), Ordering::Relaxed);
 }
 
 /// Disk-backed streaming HTTP source with **parallel full-song prefetching** (3 concurrent
@@ -51,6 +73,7 @@ impl StreamingHttpSource {
         user_agent: Option<String>,
         temp_path: PathBuf,
         final_cache_path: Option<PathBuf>,
+        buffer_ratio: Arc<AtomicU32>,
         on_cached: Option<Box<dyn FnOnce(PathBuf, u64) + Send>>,
     ) -> Result<Self> {
         let ua = user_agent
@@ -120,6 +143,7 @@ impl StreamingHttpSource {
             }
         }
         let already_complete = chunks.iter().all(|c| matches!(c, ChunkState::Done));
+        update_contiguous_buffer_ratio(&chunks, total_len, &buffer_ratio);
 
         let shared = Arc::new((
             Mutex::new(SharedDownload {
@@ -165,6 +189,7 @@ impl StreamingHttpSource {
                 let bg_final = final_cache_path.clone();
                 let bg_url = url.clone();
                 let bg_client = client.clone();
+                let bg_ratio = buffer_ratio.clone();
                 let bg_cb = on_cached_slot.clone();
 
                 let spawn_res = thread::Builder::new()
@@ -179,6 +204,7 @@ impl StreamingHttpSource {
                             bg_shared,
                             bg_priority,
                             bg_cancelled,
+                            bg_ratio,
                             bg_cb,
                         );
                     });
@@ -241,6 +267,7 @@ fn run_prefetch_worker(
     shared: Arc<(Mutex<SharedDownload>, Condvar)>,
     priority_chunk: Arc<Mutex<Option<usize>>>,
     cancelled: Arc<AtomicBool>,
+    buffer_ratio: Arc<AtomicU32>,
     on_cached: Arc<Mutex<Option<Box<dyn FnOnce(PathBuf, u64) + Send>>>>,
 ) {
     let mut out = match OpenOptions::new().write(true).read(true).open(&temp_path) {
@@ -295,6 +322,7 @@ fn run_prefetch_worker(
             Ok(()) => {
                 let mut st = shared.0.lock().unwrap();
                 st.chunks[idx] = ChunkState::Done;
+                update_contiguous_buffer_ratio(&st.chunks, total_len, &buffer_ratio);
                 shared.1.notify_all();
             }
             Err(err) => {
@@ -599,12 +627,14 @@ mod tests {
         let cached_count = Arc::new(AtomicUsize::new(0));
         let cached_cb = cached_count.clone();
 
+        let ratio = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let mut src = StreamingHttpSource::open(
             url,
             Some(total as u64),
             None,
             temp_path.clone(),
             Some(final_path.clone()),
+            ratio.clone(),
             Some(Box::new(move |p, sz| {
                 assert_eq!(sz as usize, total);
                 assert!(p.exists());
@@ -616,6 +646,7 @@ mod tests {
         let mut got = Vec::with_capacity(total);
         src.read_to_end(&mut got).unwrap();
         assert_eq!(got, payload);
+        assert!((f32::from_bits(ratio.load(Ordering::Relaxed)) - 1.0).abs() < 1e-4);
 
         // Wait briefly for the finalizer callback after the last worker exits
         for _ in 0..40 {

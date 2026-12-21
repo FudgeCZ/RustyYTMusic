@@ -251,7 +251,9 @@ pub fn view<'a>(app: &'a App, mini_id: window::Id) -> Element<'a, Message> {
             container(
                 column![
                     top,
-                    SeekBar::new(progress, pal.m3.primary, 9.0, Message::SeekRatio).view(),
+                    SeekBar::new(progress, pal.m3.primary, 9.0, Message::SeekRatio)
+                        .with_buffered(app.anim.buffer_display_ratio, app.anim.phase, is_playing)
+                        .view(),
                 ]
                 .spacing(8),
             )
@@ -348,7 +350,9 @@ pub fn view<'a>(app: &'a App, mini_id: window::Id) -> Element<'a, Message> {
             container(
                 column![
                     top,
-                    SeekBar::new(progress, pal.m3.primary, 10.0, Message::SeekRatio).view(),
+                    SeekBar::new(progress, pal.m3.primary, 10.0, Message::SeekRatio)
+                        .with_buffered(app.anim.buffer_display_ratio, app.anim.phase, is_playing)
+                        .view(),
                     lyrics_box,
                 ]
                 .spacing(8),

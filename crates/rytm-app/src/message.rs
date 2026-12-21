@@ -298,6 +298,8 @@ pub enum Message {
 
     ToggleAnimationsEnabled(bool),
     SetAnimationSpeed(f32),
+    SetMotionPreset(rytm_core::MotionPreset),
+    ReplayMotionDemo,
     ToggleAmbientCrossfade(bool),
     ToggleArtBreathing(bool),
     ToggleVisualizerBars(bool),
