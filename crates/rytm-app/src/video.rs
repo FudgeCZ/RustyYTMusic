@@ -206,6 +206,9 @@ pub struct VideoPlayer {
     #[allow(dead_code)]
     pub video_id: String,
     stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    decoded_any: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
     latest: Arc<Mutex<Option<VideoFrame>>>,
 }
 
@@ -242,8 +245,15 @@ impl VideoPlayer {
     pub fn spawn(video_id: String, url: String, start_ms: u64) -> Option<Self> {
         let ffmpeg_bin = Self::find_ffmpeg()?;
         let stop = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
+        let decoded_any = Arc::new(AtomicBool::new(false));
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
         let latest = Arc::new(Mutex::new(None));
+
         let stop_bg = stop.clone();
+        let exited_bg = exited.clone();
+        let decoded_bg = decoded_any.clone();
+        let child_bg = child_slot.clone();
         let latest_bg = latest.clone();
         let vid_log = video_id.clone();
 
@@ -283,17 +293,36 @@ impl VideoPlayer {
                     Ok(c) => c,
                     Err(e) => {
                         warn!("Failed to spawn ffmpeg for video {vid_log}: {e}");
+                        exited_bg.store(true, Ordering::Relaxed);
                         return;
                     }
                 };
                 info!("Started video stream for {vid_log} at {start_secs}s ({VIDEO_W}x{VIDEO_H}@{VIDEO_FPS}fps)");
 
-                if let Some(mut stdout) = child.stdout.take() {
+                let stdout_opt = child.stdout.take();
+                if let Ok(mut guard) = child_bg.lock() {
+                    *guard = Some(child);
+                }
+
+                // If `drop` already raced ahead before we stored `child`, kill immediately.
+                if stop_bg.load(Ordering::Relaxed) {
+                    if let Ok(mut guard) = child_bg.lock() {
+                        if let Some(mut c) = guard.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                    }
+                    exited_bg.store(true, Ordering::Relaxed);
+                    return;
+                }
+
+                if let Some(mut stdout) = stdout_opt {
                     let mut buf = vec![0u8; FRAME_BYTES];
                     while !stop_bg.load(Ordering::Relaxed) {
-                        if let Err(_) = stdout.read_exact(&mut buf) {
+                        if stdout.read_exact(&mut buf).is_err() {
                             break;
                         }
+                        decoded_bg.store(true, Ordering::Relaxed);
                         if let Ok(mut guard) = latest_bg.lock() {
                             *guard = Some(VideoFrame {
                                 width: VIDEO_W,
@@ -304,8 +333,13 @@ impl VideoPlayer {
                     }
                 }
 
-                let _ = child.kill();
-                let _ = child.wait();
+                if let Ok(mut guard) = child_bg.lock() {
+                    if let Some(mut c) = guard.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                }
+                exited_bg.store(true, Ordering::Relaxed);
                 info!("Stopped video stream for {vid_log}");
             })
             .ok()?;
@@ -313,6 +347,9 @@ impl VideoPlayer {
         Some(Self {
             video_id,
             stop,
+            exited,
+            decoded_any,
+            child: child_slot,
             latest,
         })
     }
@@ -320,10 +357,25 @@ impl VideoPlayer {
     pub fn take_latest_frame(&self) -> Option<VideoFrame> {
         self.latest.lock().ok().and_then(|mut g| g.take())
     }
+
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Relaxed)
+    }
+
+    pub fn decoded_any_frame(&self) -> bool {
+        self.decoded_any.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for VideoPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Kill ffmpeg immediately so stdout.read_exact unblocks at once (no zombie processes).
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut c) = guard.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
     }
 }

@@ -291,10 +291,15 @@ pub fn view<'a>(app: &'a App, main_id: window::Id) -> Element<'a, Message> {
     .height(Length::Fixed(44.0))
     .width(Length::Fill);
 
-    if !app.search_suggestions.is_empty()
+    let show_suggestions = !app.search_suggestions.is_empty()
         && !app.search_query.trim().is_empty()
-        && app.route != Route::Search
-    {
+        && app.route != Route::Search;
+
+    // Always keep `bar` at `container -> Column -> child[0]` so Iced never discards
+    // `text_input` focus state when suggestions appear, update, or disappear.
+    let mut col = column![bar].spacing(if show_suggestions { 2 } else { 0 });
+
+    if show_suggestions {
         let mut sugg_row = row![
             icons::search(12.0, TEXT_MUTED),
             text(s.quick_search).size(11).color(TEXT_MUTED),
@@ -314,21 +319,14 @@ pub fn view<'a>(app: &'a App, main_id: window::Id) -> Element<'a, Message> {
                 .padding([4, 11]),
             );
         }
-        container(column![bar, container(sugg_row).padding(Padding::from([4, 16]))].spacing(2))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(base_bg)),
-                ..Default::default()
-            })
-            .width(Length::Fill)
-            .into()
-    } else {
-        container(bar)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(base_bg)),
-                ..Default::default()
-            })
-            .height(Length::Fixed(44.0))
-            .width(Length::Fill)
-            .into()
+        col = col.push(container(sugg_row).padding(Padding::from([4, 16])));
     }
+
+    container(col)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(base_bg)),
+            ..Default::default()
+        })
+        .width(Length::Fill)
+        .into()
 }

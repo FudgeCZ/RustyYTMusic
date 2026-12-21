@@ -161,7 +161,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         });
 
         let (frame_w, frame_h) = if is_video && app.video_frame.is_some() {
-            (640.0_f32, 360.0_f32)
+            (576.0_f32, 324.0_f32)
         } else {
             (420.0_f32, 420.0_f32)
         };
@@ -1642,13 +1642,13 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
         .unwrap_or(false)
         && app.video_frame.is_some();
     let (art_w, art_h) = if zen_is_video {
-        (640.0_f32, 360.0_f32)
+        (560.0_f32, 315.0_f32)
     } else {
         (248.0_f32, 248.0_f32)
     };
-    let aura_w = art_w + 80.0;
+    let aura_w = art_w + 56.0;
     let aura_h = if zen_is_video {
-        art_h + 52.0
+        art_h + 28.0
     } else {
         art_h + 96.0
     };

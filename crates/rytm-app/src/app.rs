@@ -124,7 +124,8 @@ pub struct App {
     pub video_player: Option<crate::video::VideoPlayer>,
     pub video_frame: Option<image::Handle>,
     pub video_loading: bool,
-    video_url_cache: Option<(String, String)>,
+    video_url_cache: Option<(String, String, Instant)>,
+    video_req_seq: u64,
     pub ffmpeg_downloading: bool,
     pub ffmpeg_progress: Option<std::sync::Arc<crate::video::FfmpegDownloadState>>,
     pub ffmpeg_error: Option<String>,
@@ -300,6 +301,7 @@ impl App {
             video_frame: None,
             video_loading: false,
             video_url_cache: None,
+            video_req_seq: 0,
             ffmpeg_downloading: false,
             ffmpeg_progress: None,
             ffmpeg_error: None,
@@ -593,11 +595,19 @@ impl App {
                     0.0
                 };
                 self.anim.update_bass_energy(bass_target, dt_clamped);
+                let mut video_failed_without_frame = false;
                 if let Some(vp) = &self.video_player {
                     if let Some(vf) = vp.take_latest_frame() {
                         self.video_frame = Some(image::Handle::from_rgba(vf.width, vf.height, vf.rgba));
                         self.video_loading = false;
+                    } else if vp.has_exited() {
+                        video_failed_without_frame = !vp.decoded_any_frame();
+                        self.video_player = None;
+                        self.video_loading = false;
                     }
+                }
+                if video_failed_without_frame {
+                    self.video_url_cache = None;
                 }
                 if self.anim.now_playing_target == 0.0 && self.anim.now_playing_open_t <= 0.004 {
                     self.now_playing_open = false;
@@ -808,11 +818,22 @@ impl App {
                         self.anim.now_playing_open_t = 0.0;
                         self.now_playing_open = false;
                     }
+                    if !self.zen_mode {
+                        self.stop_video(false);
+                    }
+                    return Task::none();
                 } else {
                     self.now_playing_open = true;
                     self.anim.now_playing_target = 1.0;
                     if !self.settings.animations_enabled {
                         self.anim.now_playing_open_t = 1.0;
+                    }
+                    if self.playback_state == PlaybackState::Playing && self.video_player.is_none() {
+                        if let Some(t) = self.queue.current.clone() {
+                            if t.video_type == MusicVideoType::OmvVideo {
+                                return self.start_video_at(t.video_id, self.position_ms);
+                            }
+                        }
                     }
                 }
                 Task::none()
@@ -830,6 +851,9 @@ impl App {
                         self.now_playing_open = false;
                         self.anim.now_playing_open_t = 0.0;
                     }
+                    if !self.zen_mode {
+                        self.stop_video(false);
+                    }
                 } else {
                     self.now_playing_open = true;
                     self.anim.now_playing_target = 1.0;
@@ -839,10 +863,21 @@ impl App {
                         self.anim.now_playing_open_t = 1.0;
                         self.anim.np_tab_pos = target_pos;
                     }
+                    let mut out = Vec::new();
                     if tab == NowPlayingTab::Lyrics {
                         self.last_scrolled_lyric_key = None;
                         self.lyrics_content_h = 0.0;
-                        return self.maybe_auto_scroll_lyrics();
+                        out.push(self.maybe_auto_scroll_lyrics());
+                    }
+                    if self.playback_state == PlaybackState::Playing && self.video_player.is_none() {
+                        if let Some(t) = self.queue.current.clone() {
+                            if t.video_type == MusicVideoType::OmvVideo {
+                                out.push(self.start_video_at(t.video_id, self.position_ms));
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        return Task::batch(out);
                     }
                 }
                 Task::none()
@@ -853,6 +888,9 @@ impl App {
                 if !self.settings.animations_enabled {
                     self.anim.now_playing_open_t = 0.0;
                     self.now_playing_open = false;
+                }
+                if !self.zen_mode {
+                    self.stop_video(false);
                 }
                 Task::none()
             }
@@ -1209,6 +1247,15 @@ impl App {
                 if self.zen_mode {
                     self.now_playing_open = true;
                     self.anim.now_playing_target = 1.0;
+                    if self.playback_state == PlaybackState::Playing && self.video_player.is_none() {
+                        if let Some(t) = self.queue.current.clone() {
+                            if t.video_type == MusicVideoType::OmvVideo {
+                                return self.start_video_at(t.video_id, self.position_ms);
+                            }
+                        }
+                    }
+                } else if !self.now_playing_open {
+                    self.stop_video(false);
                 }
                 Task::none()
             }
@@ -1322,6 +1369,7 @@ impl App {
                 if self.queue.next_track(true).is_some() {
                     self.start_current_track(0)
                 } else {
+                    self.stop_video(true);
                     self.audio.send(AudioCommand::Stop);
                     Task::none()
                 }
@@ -1330,6 +1378,13 @@ impl App {
                 PrevAction::RestartCurrent => {
                     self.position_ms = 0;
                     self.audio.send(AudioCommand::Seek(0));
+                    if self.playback_state == PlaybackState::Playing {
+                        if let Some(t) = self.queue.current.clone() {
+                            if t.video_type == MusicVideoType::OmvVideo {
+                                return self.start_video_at(t.video_id, 0);
+                            }
+                        }
+                    }
                     Task::none()
                 }
                 PrevAction::SwitchedTrack => self.start_current_track(0),
@@ -1470,8 +1525,12 @@ impl App {
             Message::VideoUrlResolved {
                 video_id,
                 start_ms,
+                seq,
                 result,
             } => {
+                if seq != self.video_req_seq {
+                    return Task::none();
+                }
                 self.video_loading = false;
                 if self.queue.current.as_ref().map(|t| t.video_id.as_str())
                     != Some(video_id.as_str())
@@ -1483,9 +1542,18 @@ impl App {
                 {
                     return Task::none();
                 }
+                if !self.now_playing_open && !self.zen_mode {
+                    return Task::none();
+                }
+                if matches!(
+                    self.playback_state,
+                    PlaybackState::Paused | PlaybackState::Stopped
+                ) {
+                    return Task::none();
+                }
                 match result {
                     Ok(url) => {
-                        self.video_url_cache = Some((video_id.clone(), url.clone()));
+                        self.video_url_cache = Some((video_id.clone(), url.clone(), Instant::now()));
                         if let Some(vp) = crate::video::VideoPlayer::spawn(video_id, url, start_ms) {
                             self.video_player = Some(vp);
                         } else {
@@ -3024,16 +3092,33 @@ impl App {
         Task::batch(tasks)
     }
 
-    fn start_video_at(&mut self, video_id: String, start_ms: u64) -> Task<Message> {
+    fn stop_video(&mut self, clear_frame: bool) {
+        self.video_req_seq = self.video_req_seq.wrapping_add(1);
         self.video_player = None;
+        self.video_loading = false;
+        if clear_frame {
+            self.video_frame = None;
+        }
+    }
+
+    fn start_video_at(&mut self, video_id: String, start_ms: u64) -> Task<Message> {
+        self.stop_video(false);
+        if !self.now_playing_open && !self.zen_mode {
+            return Task::none();
+        }
+        if matches!(
+            self.playback_state,
+            PlaybackState::Paused | PlaybackState::Stopped
+        ) {
+            return Task::none();
+        }
         if crate::video::VideoPlayer::find_ffmpeg().is_none() {
-            self.video_loading = false;
             self.popover = ActivePopover::FfmpegMissing;
             self.anim.trigger_popover_enter(self.settings.animations_enabled);
             return Task::none();
         }
-        if let Some((cached_id, cached_url)) = &self.video_url_cache {
-            if cached_id == &video_id {
+        if let Some((cached_id, cached_url, cached_at)) = &self.video_url_cache {
+            if cached_id == &video_id && cached_at.elapsed() < Duration::from_secs(20 * 60) {
                 if let Some(vp) =
                     crate::video::VideoPlayer::spawn(video_id, cached_url.clone(), start_ms)
                 {
@@ -3043,6 +3128,7 @@ impl App {
             }
         }
         self.video_loading = true;
+        let seq = self.video_req_seq;
         let resolver = self.stream_resolver.clone();
         Task::perform(
             async move {
@@ -3050,6 +3136,7 @@ impl App {
                 Message::VideoUrlResolved {
                     video_id,
                     start_ms,
+                    seq,
                     result: res,
                 }
             },
@@ -3224,6 +3311,23 @@ impl App {
             match ev {
                 AudioEvent::StateChanged(st) => {
                     self.playback_state = st;
+                    match st {
+                        PlaybackState::Paused => self.stop_video(false),
+                        PlaybackState::Stopped => self.stop_video(true),
+                        PlaybackState::Playing => {
+                            if self.video_player.is_none()
+                                && !self.video_loading
+                                && (self.now_playing_open || self.zen_mode)
+                            {
+                                if let Some(cur) = self.queue.current.clone() {
+                                    if cur.video_type == MusicVideoType::OmvVideo {
+                                        tasks.push(self.start_video_at(cur.video_id, self.position_ms));
+                                    }
+                                }
+                            }
+                        }
+                        PlaybackState::Loading => {}
+                    }
                     self.sync_external_states(true);
                 }
                 AudioEvent::Position {
@@ -3278,6 +3382,7 @@ impl App {
                         continue;
                     }
                     let _ = self.queue.next_track(false);
+                    self.stop_video(true);
                     self.preloaded_video_id = None;
                     self.stream_retry_for = Some(video_id.clone());
                     self.stream_retry_count = 0;
@@ -3285,6 +3390,9 @@ impl App {
                     self.position_ms = 0;
                     if let Some(cur) = self.queue.current.clone() {
                         if cur.video_id == video_id {
+                            if cur.video_type == MusicVideoType::OmvVideo {
+                                tasks.push(self.start_video_at(cur.video_id.clone(), 0));
+                            }
                             let _ = self.db.record_play(&cur);
                             self.duration_ms = cur.duration_ms;
                             self.lyrics_offset_ms = self.db.get_lyrics_offset(&cur.video_id);
@@ -3375,6 +3483,7 @@ impl App {
                             "Mid-song stream failed permanently for {video_id} at {position_ms}ms: {error}"
                         );
                         self.playback_state = PlaybackState::Stopped;
+                        self.stop_video(true);
                         self.show_toast(format!("Playback interrupted: {error}"));
                     }
                 }
@@ -3404,9 +3513,22 @@ impl App {
         }
         for cmd in smtc_cmds {
             match cmd {
-                SmtcCommand::Play => self.audio.send(AudioCommand::Resume),
-                SmtcCommand::Pause => self.audio.send(AudioCommand::Pause),
-                SmtcCommand::Stop => self.audio.send(AudioCommand::Stop),
+                SmtcCommand::Play => {
+                    self.audio.send(AudioCommand::Resume);
+                    if let Some(cur) = self.queue.current.clone() {
+                        if cur.video_type == MusicVideoType::OmvVideo && self.video_player.is_none() {
+                            tasks.push(self.start_video_at(cur.video_id, self.position_ms));
+                        }
+                    }
+                }
+                SmtcCommand::Pause => {
+                    self.stop_video(false);
+                    self.audio.send(AudioCommand::Pause);
+                }
+                SmtcCommand::Stop => {
+                    self.stop_video(true);
+                    self.audio.send(AudioCommand::Stop);
+                }
                 SmtcCommand::Next => tasks.push(self.update(Message::NextTrack)),
                 SmtcCommand::Previous => tasks.push(self.update(Message::PrevTrack)),
                 SmtcCommand::Seek(ms) => tasks.push(self.update(Message::SeekMs(ms))),

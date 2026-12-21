@@ -210,6 +210,7 @@ pub enum Message {
     VideoUrlResolved {
         video_id: String,
         start_ms: u64,
+        seq: u64,
         result: Result<String, String>,
     },
     StartFfmpegDownload,
