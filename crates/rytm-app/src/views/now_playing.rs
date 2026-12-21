@@ -160,28 +160,98 @@ pub fn view(app: &App) -> Element<'_, Message> {
             ..Default::default()
         });
 
-        let art_size = 420.0_f32;
-        let art_widget: Element<'_, Message> = track
-            .thumbnail_url
-            .as_ref()
-            .and_then(|u| app.art_cache.get(u))
-            .map(|h| {
-                image(h.clone())
-                    .width(art_size)
-                    .height(art_size)
-                    .border_radius(pal.art_radius.max(10.0))
+        let (frame_w, frame_h) = if is_video && app.video_frame.is_some() {
+            (464.0_f32, 261.0_f32)
+        } else {
+            (420.0_f32, 420.0_f32)
+        };
+        let art_size = frame_w.min(frame_h);
+        let art_widget: Element<'_, Message> = if is_video {
+            if let Some(vf) = &app.video_frame {
+                image(vf.clone())
+                    .width(frame_w)
+                    .height(frame_h)
+                    .border_radius(pal.art_radius.max(12.0))
                     .content_fit(ContentFit::Cover)
                     .into()
-            })
-            .unwrap_or_else(|| {
-                container(icons::disc(92.0, Color::from_rgba(1.0, 1.0, 1.0, 0.25)))
-                    .width(art_size)
-                    .height(art_size)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .style(theme::art_placeholder_style)
+            } else {
+                let bg_thumb: Element<'_, Message> = track
+                    .thumbnail_url
+                    .as_ref()
+                    .and_then(|u| app.art_cache.get(u))
+                    .map(|h| {
+                        image(h.clone())
+                            .width(frame_w)
+                            .height(frame_h)
+                            .border_radius(pal.art_radius.max(10.0))
+                            .content_fit(ContentFit::Cover)
+                            .into()
+                    })
+                    .unwrap_or_else(|| {
+                        container(icons::disc(92.0, Color::from_rgba(1.0, 1.0, 1.0, 0.25)))
+                            .width(frame_w)
+                            .height(frame_h)
+                            .align_x(Alignment::Center)
+                            .align_y(Alignment::Center)
+                            .style(theme::art_placeholder_style)
+                            .into()
+                    });
+                if app.video_loading {
+                    stack![
+                        bg_thumb,
+                        container(
+                            container(
+                                text("Loading video…")
+                                    .size(12)
+                                    .font(theme::font_semibold())
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .padding([6, 14])
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.68))),
+                                border: Border {
+                                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                                    width: 1.0,
+                                    radius: Radius::from(14.0),
+                                },
+                                ..Default::default()
+                            }),
+                        )
+                        .width(frame_w)
+                        .height(frame_h)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                    ]
+                    .width(frame_w)
+                    .height(frame_h)
                     .into()
-            });
+                } else {
+                    bg_thumb
+                }
+            }
+        } else {
+            track
+                .thumbnail_url
+                .as_ref()
+                .and_then(|u| app.art_cache.get(u))
+                .map(|h| {
+                    image(h.clone())
+                        .width(frame_w)
+                        .height(frame_h)
+                        .border_radius(pal.art_radius.max(10.0))
+                        .content_fit(ContentFit::Cover)
+                        .into()
+                })
+                .unwrap_or_else(|| {
+                    container(icons::disc(92.0, Color::from_rgba(1.0, 1.0, 1.0, 0.25)))
+                        .width(frame_w)
+                        .height(frame_h)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center)
+                        .style(theme::art_placeholder_style)
+                        .into()
+                })
+        };
 
         // Clean crisp frame with optional live bass-reactive aura glow behind the cover
         let art_frame = container(art_widget).style(move |_| container::Style {
@@ -1511,32 +1581,55 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
     .padding([14, 26])
     .width(Length::Fill);
 
-    // Center cover + bass aura
-    let art_size = 248.0_f32;
-    let aura_size = art_size + 112.0;
-    let art_content: Element<'_, Message> = app
+    // Center cover / live video + bass aura
+    let zen_is_video = app
         .queue
         .current
         .as_ref()
-        .and_then(|t| t.thumbnail_url.as_ref())
-        .and_then(|u| app.art_cache.get(u))
-        .map(|h| {
-            image(h.clone())
-                .width(art_size)
-                .height(art_size)
-                .border_radius(18.0)
+        .map(|t| t.video_type == MusicVideoType::OmvVideo)
+        .unwrap_or(false)
+        && app.video_frame.is_some();
+    let (art_w, art_h) = if zen_is_video {
+        (448.0_f32, 252.0_f32)
+    } else {
+        (248.0_f32, 248.0_f32)
+    };
+    let aura_size = art_w.max(art_h) + 96.0;
+    let art_content: Element<'_, Message> = if zen_is_video {
+        if let Some(vf) = &app.video_frame {
+            image(vf.clone())
+                .width(art_w)
+                .height(art_h)
+                .border_radius(16.0)
                 .content_fit(ContentFit::Cover)
                 .into()
-        })
-        .unwrap_or_else(|| {
-            container(icons::disc(72.0, Color::from_rgba(1.0, 1.0, 1.0, 0.22)))
-                .width(art_size)
-                .height(art_size)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(theme::art_placeholder_style)
-                .into()
-        });
+        } else {
+            space::horizontal().width(art_w).into()
+        }
+    } else {
+        app.queue
+            .current
+            .as_ref()
+            .and_then(|t| t.thumbnail_url.as_ref())
+            .and_then(|u| app.art_cache.get(u))
+            .map(|h| {
+                image(h.clone())
+                    .width(art_w)
+                    .height(art_h)
+                    .border_radius(18.0)
+                    .content_fit(ContentFit::Cover)
+                    .into()
+            })
+            .unwrap_or_else(|| {
+                container(icons::disc(72.0, Color::from_rgba(1.0, 1.0, 1.0, 0.22)))
+                    .width(art_w)
+                    .height(art_h)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(theme::art_placeholder_style)
+                    .into()
+            })
+    };
 
     let framed_art = container(art_content).style(|_| container::Style {
         border: Border {
@@ -1601,42 +1694,61 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
             )
         };
 
-        column![
-            text(if prev_line.is_empty() { " ".to_string() } else { prev_line })
-                .size(18)
-                .font(theme::font_medium())
-                .align_x(Alignment::Center)
-                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.34)),
-            container(
-                text(if active_line.is_empty() { "♪".to_string() } else { active_line })
-                    .size(38)
-                    .font(theme::font_bold())
+        let ease = app.anim.eased_lyric_transition();
+        let glide_y = (1.0 - ease) * 18.0;
+        let prev_alpha = (1.0 - ease) * 0.42 + 0.34;
+        let prev_size = 22.0 - ease * 4.0;
+        let active_alpha = 0.48 + ease * 0.52;
+        let active_size = 30.0 + ease * 8.0;
+        let glow_alpha = if app.settings.lyrics_glow_enabled {
+            0.03 + ease * 0.12
+        } else {
+            0.0
+        };
+        let next_alpha = 0.28 + ease * 0.24;
+
+        container(
+            column![
+                space::vertical().height(Length::Fixed(glide_y)),
+                text(if prev_line.is_empty() { " ".to_string() } else { prev_line })
+                    .size(prev_size)
+                    .font(theme::font_medium())
                     .align_x(Alignment::Center)
-                    .color(TEXT_PRIMARY),
-            )
-            .padding([10, 24])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(
-                    pal.m3.primary.r,
-                    pal.m3.primary.g,
-                    pal.m3.primary.b,
-                    if app.settings.lyrics_glow_enabled { 0.14 } else { 0.0 },
-                ))),
-                border: Border {
-                    radius: Radius::from(18.0),
+                    .color(Color::from_rgba(1.0, 1.0, 1.0, prev_alpha)),
+                container(
+                    text(if active_line.is_empty() { "♪".to_string() } else { active_line })
+                        .size(active_size)
+                        .font(theme::font_bold())
+                        .align_x(Alignment::Center)
+                        .color(Color::from_rgba(1.0, 1.0, 1.0, active_alpha)),
+                )
+                .padding([10, 26])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        pal.m3.primary.r,
+                        pal.m3.primary.g,
+                        pal.m3.primary.b,
+                        glow_alpha,
+                    ))),
+                    border: Border {
+                        radius: Radius::from(18.0),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            }),
-            text(if next_line.is_empty() { " ".to_string() } else { next_line })
-                .size(20)
-                .font(theme::font_medium())
-                .align_x(Alignment::Center)
-                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.50)),
-        ]
-        .spacing(12)
-        .max_width(860.0)
+                }),
+                text(if next_line.is_empty() { " ".to_string() } else { next_line })
+                    .size(19.5)
+                    .font(theme::font_medium())
+                    .align_x(Alignment::Center)
+                    .color(Color::from_rgba(1.0, 1.0, 1.0, next_alpha)),
+            ]
+            .spacing(12)
+            .max_width(880.0)
+            .align_x(Alignment::Center),
+        )
+        .height(Length::Fixed(192.0))
         .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
         .into()
     } else {
         container(

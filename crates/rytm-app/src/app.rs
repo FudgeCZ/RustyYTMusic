@@ -121,6 +121,10 @@ pub struct App {
     pub lyrics_loading: bool,
     pub lyrics_offset_ms: i64,
     preloaded_video_id: Option<String>,
+    pub video_player: Option<crate::video::VideoPlayer>,
+    pub video_frame: Option<image::Handle>,
+    pub video_loading: bool,
+    video_url_cache: Option<(String, String)>,
     stream_retry_for: Option<String>,
     stream_retry_count: u8,
     radio_fetching_for: Option<String>,
@@ -287,6 +291,10 @@ impl App {
             lyrics_loading: false,
             lyrics_offset_ms: 0,
             preloaded_video_id: None,
+            video_player: None,
+            video_frame: None,
+            video_loading: false,
+            video_url_cache: None,
             stream_retry_for: None,
             stream_retry_count: 0,
             radio_fetching_for: None,
@@ -495,6 +503,7 @@ impl App {
                 || has_shimmer
                 || is_buffering_visible
                 || in_motion_settings
+                || self.video_player.is_some()
                 || (is_playing
                     && has_live_visuals
                     && (self.settings.visualizer_bars_enabled
@@ -575,6 +584,12 @@ impl App {
                     0.0
                 };
                 self.anim.update_bass_energy(bass_target, dt_clamped);
+                if let Some(vp) = &self.video_player {
+                    if let Some(vf) = vp.take_latest_frame() {
+                        self.video_frame = Some(image::Handle::from_rgba(vf.width, vf.height, vf.rgba));
+                        self.video_loading = false;
+                    }
+                }
                 if self.anim.now_playing_target == 0.0 && self.anim.now_playing_open_t <= 0.004 {
                     self.now_playing_open = false;
                 }
@@ -1275,8 +1290,18 @@ impl App {
                 self.last_anim_instant = Instant::now();
                 self.anim.trigger_play_pulse(self.settings.animations_enabled);
                 match self.playback_state {
-                    PlaybackState::Playing => self.audio.send(AudioCommand::Pause),
-                    PlaybackState::Paused => self.audio.send(AudioCommand::Resume),
+                    PlaybackState::Playing => {
+                        self.audio.send(AudioCommand::Pause);
+                        self.video_player = None;
+                    }
+                    PlaybackState::Paused => {
+                        self.audio.send(AudioCommand::Resume);
+                        if let Some(t) = self.queue.current.clone() {
+                            if t.video_type == MusicVideoType::OmvVideo {
+                                return self.start_video_at(t.video_id, self.position_ms);
+                            }
+                        }
+                    }
                     PlaybackState::Stopped if self.queue.current.is_some() => {
                         return self.start_current_track(0);
                     }
@@ -1307,7 +1332,13 @@ impl App {
                 self.audio.send(AudioCommand::Seek(target));
                 self.sync_external_states(true);
                 self.last_scrolled_lyric_key = None;
-                self.maybe_auto_scroll_lyrics()
+                let scroll_t = self.maybe_auto_scroll_lyrics();
+                if let Some(t) = self.queue.current.clone() {
+                    if t.video_type == MusicVideoType::OmvVideo && self.playback_state == PlaybackState::Playing {
+                        return Task::batch([scroll_t, self.start_video_at(t.video_id, target)]);
+                    }
+                }
+                scroll_t
             }
             Message::SeekMs(ms) => {
                 let target = ms.min(self.duration_ms.max(ms));
@@ -1315,7 +1346,13 @@ impl App {
                 self.audio.send(AudioCommand::Seek(target));
                 self.sync_external_states(true);
                 self.last_scrolled_lyric_key = None;
-                self.maybe_auto_scroll_lyrics()
+                let scroll_t = self.maybe_auto_scroll_lyrics();
+                if let Some(t) = self.queue.current.clone() {
+                    if t.video_type == MusicVideoType::OmvVideo && self.playback_state == PlaybackState::Playing {
+                        return Task::batch([scroll_t, self.start_video_at(t.video_id, target)]);
+                    }
+                }
+                scroll_t
             }
             Message::SetVolume(v) => {
                 self.settings.volume = v.clamp(0.0, 1.0);
@@ -1414,6 +1451,37 @@ impl App {
             }
 
             // ---- Async Stream / Radio / Lyrics / Artwork ----
+            Message::VideoUrlResolved {
+                video_id,
+                start_ms,
+                result,
+            } => {
+                self.video_loading = false;
+                if self.queue.current.as_ref().map(|t| t.video_id.as_str())
+                    != Some(video_id.as_str())
+                {
+                    return Task::none();
+                }
+                if self.queue.current.as_ref().map(|t| t.video_type)
+                    != Some(MusicVideoType::OmvVideo)
+                {
+                    return Task::none();
+                }
+                match result {
+                    Ok(url) => {
+                        self.video_url_cache = Some((video_id.clone(), url.clone()));
+                        if let Some(vp) = crate::video::VideoPlayer::spawn(video_id, url, start_ms) {
+                            self.video_player = Some(vp);
+                        } else {
+                            self.show_toast("FFmpeg not found — playing audio only".into());
+                        }
+                    }
+                    Err(e) => {
+                        warn!("Video URL resolve failed for {video_id}: {e}");
+                    }
+                }
+                Task::none()
+            }
             Message::StreamResolved {
                 video_id,
                 start_ms,
@@ -2822,6 +2890,9 @@ impl App {
         self.duration_ms = track.duration_ms;
         self.playback_state = PlaybackState::Loading;
         self.preloaded_video_id = None;
+        self.video_player = None;
+        self.video_frame = None;
+        self.video_loading = false;
         self.stream_retry_for = Some(track.video_id.clone());
         self.stream_retry_count = 0;
         self.anim.trigger_track_change(self.settings.animations_enabled);
@@ -2842,6 +2913,9 @@ impl App {
         }
 
         let mut tasks = vec![self.resolve_stream_task(&track, start_ms, false)];
+        if track.video_type == MusicVideoType::OmvVideo {
+            tasks.push(self.start_video_at(track.video_id.clone(), start_ms));
+        }
 
         // Lyrics: check SQLite cache first, else fetch asynchronously
         if let Some(cached) = self.db.get_cached_lyrics(&track.video_id) {
@@ -2888,6 +2962,33 @@ impl App {
         self.push_smtc_metadata();
         self.sync_external_states(true);
         Task::batch(tasks)
+    }
+
+    fn start_video_at(&mut self, video_id: String, start_ms: u64) -> Task<Message> {
+        self.video_player = None;
+        if let Some((cached_id, cached_url)) = &self.video_url_cache {
+            if cached_id == &video_id {
+                if let Some(vp) =
+                    crate::video::VideoPlayer::spawn(video_id, cached_url.clone(), start_ms)
+                {
+                    self.video_player = Some(vp);
+                }
+                return Task::none();
+            }
+        }
+        self.video_loading = true;
+        let resolver = self.stream_resolver.clone();
+        Task::perform(
+            async move {
+                let res = resolver.resolve_video_url(&video_id).await.map_err(|e| e.to_string());
+                Message::VideoUrlResolved {
+                    video_id,
+                    start_ms,
+                    result: res,
+                }
+            },
+            |m| m,
+        )
     }
 
     fn spawn_radio_fetch(&mut self, vid: String) -> Task<Message> {
@@ -3603,7 +3704,7 @@ impl App {
     pub fn maybe_auto_scroll_lyrics(&mut self) -> Task<Message> {
         let np_lyrics = self.now_playing_open && self.np_tab == NowPlayingTab::Lyrics;
         let full_lyrics = !self.now_playing_open && self.route == Route::LyricsFull;
-        if !np_lyrics && !full_lyrics {
+        if !np_lyrics && !full_lyrics && !self.zen_mode {
             return Task::none();
         }
         let Some(track) = &self.queue.current else {

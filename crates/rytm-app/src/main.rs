@@ -8,6 +8,7 @@ mod message;
 mod self_test;
 mod theme;
 mod updater;
+mod video;
 mod views;
 mod widgets;
 

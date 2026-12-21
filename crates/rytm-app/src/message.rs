@@ -205,6 +205,11 @@ pub enum Message {
         preload: bool,
         result: Result<ResolvedAudioReady, String>,
     },
+    VideoUrlResolved {
+        video_id: String,
+        start_ms: u64,
+        result: Result<String, String>,
+    },
     RadioLoaded {
         for_video_id: String,
         tracks: Vec<Track>,

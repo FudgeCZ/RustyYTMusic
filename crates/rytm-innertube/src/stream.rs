@@ -337,6 +337,89 @@ impl StreamResolver {
         chosen.context("Empty audio candidate list")
     }
 
+    /// Resolves a direct MP4 video stream URL (<=480p) for displaying the Music Video
+    /// inside Now Playing / Zen Theater when switched to `Video` mode.
+    pub async fn resolve_video_url(&self, video_id: &str) -> Result<String> {
+        // Prefer yt-dlp (most reliable direct MP4 video URL without SABR/PO-token cutoff)
+        if self.allow_yt_dlp {
+            if let Ok(bin) = self.ensure_yt_dlp().await {
+                let page_url = format!("https://music.youtube.com/watch?v={video_id}");
+                let output = tokio::process::Command::new(&bin)
+                    .args([
+                        "-f",
+                        "bestvideo[ext=mp4][height<=480]/best[ext=mp4][height<=480]/best[ext=mp4]",
+                        "-g",
+                        "--no-playlist",
+                        "--no-warnings",
+                        &page_url,
+                    ])
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .await;
+                if let Ok(out) = output {
+                    if out.status.success() {
+                        let first_line = String::from_utf8_lossy(&out.stdout)
+                            .lines()
+                            .map(|l| l.trim())
+                            .find(|l| l.starts_with("http"))
+                            .map(String::from);
+                        if let Some(url) = first_line {
+                            info!("Resolved MP4 video URL for {video_id} via yt-dlp");
+                            return Ok(url);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fallback: Innertube progressive/adaptive MP4 video stream
+        for profile in [
+            ClientProfile::AndroidVr,
+            ClientProfile::Ios,
+            ClientProfile::TvEmbedded,
+        ] {
+            if let Ok(doc) = self
+                .client
+                .post(
+                    "player",
+                    profile,
+                    json!({
+                        "videoId": video_id,
+                        "contentCheckOk": true,
+                        "racyCheckOk": true
+                    }),
+                    false,
+                )
+                .await
+            {
+                let mut best: Option<(u64, String)> = None;
+                for key in ["formats", "adaptiveFormats"] {
+                    if let Some(arr) = doc
+                        .pointer(&format!("/streamingData/{key}"))
+                        .and_then(|v| v.as_array())
+                    {
+                        for f in arr {
+                            let mime = f.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+                            let url = f.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                            let h = f.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if mime.starts_with("video/mp4") && !url.is_empty() && h > 0 && h <= 720 {
+                                if best.as_ref().map(|(bh, _)| h > *bh).unwrap_or(true) {
+                                    best = Some((h, url.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((h, url)) = best {
+                    info!("Resolved {h}p MP4 video URL for {video_id} via {}", profile.client_name());
+                    return Ok(url);
+                }
+            }
+        }
+
+        anyhow::bail!("No playable MP4 video stream found for {video_id}")
+    }
+
     async fn resolve_via_yt_dlp(
         &self,
         video_id: &str,
