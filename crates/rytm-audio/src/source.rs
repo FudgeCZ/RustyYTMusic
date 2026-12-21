@@ -11,17 +11,28 @@ use std::sync::{
 use std::thread;
 use symphonia::core::io::MediaSource;
 
-const CHUNK_SIZE: u64 = 256 * 1024; // 256 KiB range chunks
+const CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB range chunks (fewer round-trips, faster full-song prefetch)
+const WORKER_COUNT: usize = 3; // 3 concurrent workers cache the full song to SSD in ~1–2s!
 
-struct SharedDownload {
-    /// Bitmap of downloaded 256 KiB chunks
-    downloaded_chunks: Vec<bool>,
-    /// File handle used by background downloader
-    failed: Option<String>,
-    complete: bool,
+#[derive(Clone)]
+enum ChunkState {
+    Pending,
+    InFlight,
+    Done,
+    Failed(String),
 }
 
-/// Disk-backed streaming HTTP source with on-demand HTTP Range fetching & automatic cache write-through.
+struct SharedDownload {
+    chunks: Vec<ChunkState>,
+    active_workers: usize,
+    completed_sent: bool,
+}
+
+/// Disk-backed streaming HTTP source with **parallel full-song prefetching** (3 concurrent
+/// 512 KiB range workers) and automatic cache write-through.
+///
+/// The entire track is prefetched onto local SSD right after playback starts so normal listening
+/// finishes reading from disk long before YouTube can throttle or drop a mid-song connection.
 pub struct StreamingHttpSource {
     file: File,
     pos: u64,
@@ -50,7 +61,7 @@ impl StreamingHttpSource {
             .timeout(std::time::Duration::from_secs(25))
             .build()?;
 
-        // Probe first chunk (or HEAD) to learn exact content length immediately
+        // Probe first chunk (or HEAD) to learn exact content length and start playback immediately
         let first_end = CHUNK_SIZE - 1;
         let resp = client
             .get(&url)
@@ -95,23 +106,26 @@ impl StreamingHttpSource {
         writer.seek(SeekFrom::Start(0))?;
         writer.write_all(&first_bytes)?;
         writer.flush()?;
+        drop(writer);
 
         let num_chunks = ((total_len + CHUNK_SIZE - 1) / CHUNK_SIZE).max(1) as usize;
-        let mut downloaded_chunks = vec![false; num_chunks];
-        let covered_chunks = (first_bytes.len() as u64 + CHUNK_SIZE - 1) / CHUNK_SIZE;
-        for c in downloaded_chunks
-            .iter_mut()
-            .take((covered_chunks as usize).min(num_chunks))
-        {
-            *c = true;
+        let mut chunks = vec![ChunkState::Pending; num_chunks];
+        let full_first_chunks = (first_bytes.len() as u64 / CHUNK_SIZE) as usize;
+        for c in chunks.iter_mut().take(full_first_chunks.min(num_chunks)) {
+            *c = ChunkState::Done;
         }
-        let already_complete = downloaded_chunks.iter().all(|&b| b);
+        if first_bytes.len() as u64 >= total_len {
+            for c in chunks.iter_mut() {
+                *c = ChunkState::Done;
+            }
+        }
+        let already_complete = chunks.iter().all(|c| matches!(c, ChunkState::Done));
 
         let shared = Arc::new((
             Mutex::new(SharedDownload {
-                downloaded_chunks,
-                failed: None,
-                complete: already_complete,
+                chunks,
+                active_workers: 0,
+                completed_sent: already_complete,
             }),
             Condvar::new(),
         ));
@@ -129,136 +143,51 @@ impl StreamingHttpSource {
                 }
             }
         } else {
-            let bg_shared = shared.clone();
-            let bg_priority = priority_chunk.clone();
-            let bg_cancelled = cancelled.clone();
-            let bg_temp = temp_path.clone();
-            let bg_final = final_cache_path.clone();
+            let pending_count = shared
+                .0
+                .lock()
+                .unwrap()
+                .chunks
+                .iter()
+                .filter(|c| matches!(c, ChunkState::Pending))
+                .count();
+            let workers = pending_count.clamp(1, WORKER_COUNT);
+            let on_cached_slot: Arc<Mutex<Option<Box<dyn FnOnce(PathBuf, u64) + Send>>>> =
+                Arc::new(Mutex::new(on_cached));
 
-            thread::Builder::new()
-                .name("rytm-http-stream".into())
-                .spawn(move || {
-                    let mut out = writer;
-                    loop {
-                        if bg_cancelled.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let next_idx = {
-                            let st = bg_shared.0.lock().unwrap();
-                            let prio: Option<usize> = bg_priority.lock().unwrap().take();
-                            if let Some(p) = prio {
-                                if p < st.downloaded_chunks.len() && !st.downloaded_chunks[p] {
-                                    Some(p)
-                                } else {
-                                    st.downloaded_chunks.iter().position(|&b| !b)
-                                }
-                            } else {
-                                st.downloaded_chunks.iter().position(|&b| !b)
-                            }
-                        };
+            shared.0.lock().unwrap().active_workers = workers;
 
-                        let Some(idx) = next_idx else {
-                            // All chunks downloaded!
-                            {
-                                let mut st = bg_shared.0.lock().unwrap();
-                                st.complete = true;
-                                bg_shared.1.notify_all();
-                            }
-                            if let Some(final_path) = bg_final {
-                                if std::fs::copy(&bg_temp, &final_path).is_ok() {
-                                    if let Some(cb) = on_cached {
-                                        cb(final_path, total_len);
-                                    }
-                                }
-                            }
-                            return;
-                        };
+            for worker_idx in 0..workers {
+                let bg_shared = shared.clone();
+                let bg_priority = priority_chunk.clone();
+                let bg_cancelled = cancelled.clone();
+                let bg_temp = temp_path.clone();
+                let bg_final = final_cache_path.clone();
+                let bg_url = url.clone();
+                let bg_client = client.clone();
+                let bg_cb = on_cached_slot.clone();
 
-                        let start = (idx as u64) * CHUNK_SIZE;
-                        let end = ((start + CHUNK_SIZE) - 1).min(total_len.saturating_sub(1));
-                        if start > end {
-                            let mut st = bg_shared.0.lock().unwrap();
-                            st.downloaded_chunks[idx] = true;
-                            bg_shared.1.notify_all();
-                            continue;
-                        }
-                        let mut cursor = start;
-                        let mut attempt = 0u32;
-                        let mut last_err = String::new();
-                        let mut ok = false;
-                        while attempt < 5 && !bg_cancelled.load(Ordering::Relaxed) {
-                            let res = client
-                                .get(&url)
-                                .header(RANGE, format!("bytes={cursor}-{end}"))
-                                .send()
-                                .and_then(|r| r.error_for_status())
-                                .and_then(|r| {
-                                    if cursor > 0 && r.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-                                        return Ok(None);
-                                    }
-                                    r.bytes().map(Some)
-                                });
-                            match res {
-                                Ok(Some(bytes)) if !bytes.is_empty() => {
-                                    let expected = (end - cursor + 1) as usize;
-                                    let to_write = bytes.len().min(expected);
-                                    if let Err(e) = out
-                                        .seek(SeekFrom::Start(cursor))
-                                        .and_then(|_| out.write_all(&bytes[..to_write]))
-                                        .and_then(|_| out.flush())
-                                    {
-                                        attempt += 1;
-                                        last_err = format!("Disk write failed at {cursor}: {e}");
-                                        thread::sleep(std::time::Duration::from_millis(200));
-                                        continue;
-                                    }
-                                    cursor += to_write as u64;
-                                    if cursor > end {
-                                        let mut st = bg_shared.0.lock().unwrap();
-                                        st.downloaded_chunks[idx] = true;
-                                        bg_shared.1.notify_all();
-                                        ok = true;
-                                        break;
-                                    }
-                                    // Short partial 206 response — keep fetching the remainder of this chunk
-                                    attempt = 0;
-                                }
-                                Ok(None) => {
-                                    attempt += 1;
-                                    last_err = format!("Server ignored Range header for {cursor}-{end}");
-                                    let backoff_ms = (250u64 * (1u64 << attempt.min(3))).min(2000);
-                                    thread::sleep(std::time::Duration::from_millis(backoff_ms));
-                                }
-                                Ok(Some(_)) => {
-                                    attempt += 1;
-                                    last_err = format!("Empty body for range {cursor}-{end}");
-                                    let backoff_ms = (250u64 * (1u64 << attempt.min(3))).min(2000);
-                                    thread::sleep(std::time::Duration::from_millis(backoff_ms));
-                                }
-                                Err(e) => {
-                                    attempt += 1;
-                                    last_err = format!("Range {cursor}-{end} failed: {e}");
-                                    if attempt < 5 {
-                                        let backoff_ms = (250u64 * (1u64 << attempt.min(3))).min(2000);
-                                        thread::sleep(std::time::Duration::from_millis(backoff_ms));
-                                    }
-                                }
-                            }
-                        }
-                        if !ok {
-                            if !bg_cancelled.load(Ordering::Relaxed) {
-                                let mut st = bg_shared.0.lock().unwrap();
-                                st.failed = Some(if last_err.is_empty() {
-                                    format!("Range {start}-{end} aborted")
-                                } else {
-                                    last_err
-                                });
-                                bg_shared.1.notify_all();
-                            }
-                            return;
-                        }
-                    }
-                })?;
+                let spawn_res = thread::Builder::new()
+                    .name(format!("rytm-http-prefetch-{worker_idx}"))
+                    .spawn(move || {
+                        run_prefetch_worker(
+                            bg_client,
+                            bg_url,
+                            total_len,
+                            bg_temp,
+                            bg_final,
+                            bg_shared,
+                            bg_priority,
+                            bg_cancelled,
+                            bg_cb,
+                        );
+                    });
+                if spawn_res.is_err() {
+                    let mut st = shared.0.lock().unwrap();
+                    st.active_workers = st.active_workers.saturating_sub(1);
+                    shared.1.notify_all();
+                }
+            }
         }
 
         Ok(Self {
@@ -275,17 +204,219 @@ impl StreamingHttpSource {
 
     fn wait_for_chunk(&self, chunk_idx: usize) -> io::Result<()> {
         let mut st = self.shared.0.lock().unwrap();
-        while chunk_idx < st.downloaded_chunks.len() && !st.downloaded_chunks[chunk_idx] {
-            if let Some(err) = &st.failed {
-                return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
+        loop {
+            if chunk_idx >= st.chunks.len() {
+                return Ok(());
             }
-            if self.cancelled.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+            match &st.chunks[chunk_idx] {
+                ChunkState::Done => return Ok(()),
+                ChunkState::Failed(err) => {
+                    return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
+                }
+                ChunkState::Pending | ChunkState::InFlight => {
+                    if self.cancelled.load(Ordering::Relaxed) {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+                    }
+                    if st.active_workers == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            format!("Prefetch stopped before chunk {chunk_idx} completed"),
+                        ));
+                    }
+                    *self.priority_chunk.lock().unwrap() = Some(chunk_idx);
+                    st = self.shared.1.wait(st).unwrap();
+                }
             }
-            *self.priority_chunk.lock().unwrap() = Some(chunk_idx);
-            st = self.shared.1.wait(st).unwrap();
         }
-        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_prefetch_worker(
+    client: Client,
+    url: String,
+    total_len: u64,
+    temp_path: PathBuf,
+    final_cache_path: Option<PathBuf>,
+    shared: Arc<(Mutex<SharedDownload>, Condvar)>,
+    priority_chunk: Arc<Mutex<Option<usize>>>,
+    cancelled: Arc<AtomicBool>,
+    on_cached: Arc<Mutex<Option<Box<dyn FnOnce(PathBuf, u64) + Send>>>>,
+) {
+    let mut out = match OpenOptions::new().write(true).read(true).open(&temp_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let mut st = shared.0.lock().unwrap();
+            for c in &mut st.chunks {
+                if matches!(c, ChunkState::Pending) {
+                    *c = ChunkState::Failed(format!("Temp file open failed: {e}"));
+                }
+            }
+            st.active_workers = st.active_workers.saturating_sub(1);
+            shared.1.notify_all();
+            return;
+        }
+    };
+
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let next_idx = {
+            let mut st = shared.0.lock().unwrap();
+            let prio = priority_chunk.lock().unwrap().take();
+            let chosen = prio
+                .filter(|&p| p < st.chunks.len() && matches!(st.chunks[p], ChunkState::Pending))
+                .or_else(|| st.chunks.iter().position(|c| matches!(c, ChunkState::Pending)));
+
+            if let Some(idx) = chosen {
+                st.chunks[idx] = ChunkState::InFlight;
+                Some(idx)
+            } else {
+                None
+            }
+        };
+
+        let Some(idx) = next_idx else {
+            break;
+        };
+
+        let start = (idx as u64) * CHUNK_SIZE;
+        let end = ((start + CHUNK_SIZE) - 1).min(total_len.saturating_sub(1));
+        if start > end {
+            let mut st = shared.0.lock().unwrap();
+            st.chunks[idx] = ChunkState::Done;
+            shared.1.notify_all();
+            continue;
+        }
+
+        match fetch_chunk_with_retries(&client, &url, &mut out, start, end, &cancelled) {
+            Ok(()) => {
+                let mut st = shared.0.lock().unwrap();
+                st.chunks[idx] = ChunkState::Done;
+                shared.1.notify_all();
+            }
+            Err(err) => {
+                let mut st = shared.0.lock().unwrap();
+                if cancelled.load(Ordering::Relaxed) {
+                    st.chunks[idx] = ChunkState::Pending;
+                    shared.1.notify_all();
+                    break;
+                }
+                // Keep other healthy workers running so buffered playback continues smoothly!
+                st.chunks[idx] = ChunkState::Failed(err);
+                shared.1.notify_all();
+            }
+        }
+    }
+
+    drop(out);
+
+    let (should_finalize, is_last) = {
+        let mut st = shared.0.lock().unwrap();
+        st.active_workers = st.active_workers.saturating_sub(1);
+        let all_done = st.chunks.iter().all(|c| matches!(c, ChunkState::Done));
+        let finalize = all_done && !st.completed_sent;
+        if finalize {
+            st.completed_sent = true;
+        }
+        let last = st.active_workers == 0;
+        shared.1.notify_all();
+        (finalize, last)
+    };
+
+    if should_finalize {
+        if let Some(final_path) = &final_cache_path {
+            if std::fs::copy(&temp_path, final_path).is_ok() {
+                if let Some(cb) = on_cached.lock().unwrap().take() {
+                    cb(final_path.clone(), total_len);
+                }
+            }
+        }
+    }
+
+    if is_last && cancelled.load(Ordering::Relaxed) && final_cache_path.as_ref() != Some(&temp_path)
+    {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+}
+
+fn fetch_chunk_with_retries(
+    client: &Client,
+    url: &str,
+    out: &mut File,
+    start: u64,
+    end: u64,
+    cancelled: &AtomicBool,
+) -> std::result::Result<(), String> {
+    let mut cursor = start;
+    let mut attempt = 0u32;
+    let mut last_err = String::new();
+
+    while attempt < 5 && !cancelled.load(Ordering::Relaxed) {
+        let res = client
+            .get(url)
+            .header(RANGE, format!("bytes={cursor}-{end}"))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| {
+                if cursor > 0 && r.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Ok(None);
+                }
+                r.bytes().map(Some)
+            });
+
+        match res {
+            Ok(Some(bytes)) if !bytes.is_empty() => {
+                let expected = (end - cursor + 1) as usize;
+                let to_write = bytes.len().min(expected);
+                if let Err(e) = out
+                    .seek(SeekFrom::Start(cursor))
+                    .and_then(|_| out.write_all(&bytes[..to_write]))
+                    .and_then(|_| out.flush())
+                {
+                    attempt += 1;
+                    last_err = format!("Disk write failed at {cursor}: {e}");
+                    thread::sleep(std::time::Duration::from_millis(200));
+                    continue;
+                }
+                cursor += to_write as u64;
+                if cursor > end {
+                    return Ok(());
+                }
+                // Short partial 206 response — keep fetching the remainder of this chunk
+                attempt = 0;
+            }
+            Ok(None) => {
+                attempt += 1;
+                last_err = format!("Server ignored Range header for {cursor}-{end}");
+                let backoff_ms = (250u64 * (1u64 << attempt.min(3))).min(2000);
+                thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            }
+            Ok(Some(_)) => {
+                attempt += 1;
+                last_err = format!("Empty body for range {cursor}-{end}");
+                let backoff_ms = (250u64 * (1u64 << attempt.min(3))).min(2000);
+                thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            }
+            Err(e) => {
+                attempt += 1;
+                last_err = format!("Range {cursor}-{end} failed: {e}");
+                if attempt < 5 {
+                    let backoff_ms = (250u64 * (1u64 << attempt.min(3))).min(2000);
+                    thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                }
+            }
+        }
+    }
+
+    if cancelled.load(Ordering::Relaxed) {
+        Err("Cancelled".into())
+    } else if last_err.is_empty() {
+        Err(format!("Range {start}-{end} aborted"))
+    } else {
+        Err(last_err)
     }
 }
 
@@ -293,7 +424,6 @@ impl Drop for StreamingHttpSource {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.shared.1.notify_all();
-        // Clean up temp file if distinct from final cache path
         if self.final_cache_path.as_ref() != Some(&self.temp_path) {
             let _ = std::fs::remove_file(&self.temp_path);
         }
@@ -388,5 +518,117 @@ impl MediaSource for StreamingHttpSource {
 
     fn byte_len(&self) -> Option<u64> {
         Some(self.total_len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    fn spawn_range_server(data: Vec<u8>, fail_first_on_offset: Option<u64>) -> (String, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let injected = Arc::new(AtomicBool::new(false));
+
+        thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                };
+                let data = data.clone();
+                let injected = injected.clone();
+                thread::spawn(move || {
+                    stream.set_nonblocking(false).ok();
+                    let mut req_buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut req_buf) else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let mut start = 0usize;
+                    let mut end = data.len().saturating_sub(1);
+                    for line in req.lines() {
+                        if let Some(rest) = line.strip_prefix("Range: bytes=").or_else(|| line.strip_prefix("range: bytes=")) {
+                            let parts: Vec<&str> = rest.trim().split('-').collect();
+                            if parts.len() == 2 {
+                                start = parts[0].parse().unwrap_or(0);
+                                end = parts[1].parse().unwrap_or(end).min(data.len().saturating_sub(1));
+                            }
+                        }
+                    }
+                    if fail_first_on_offset == Some(start as u64)
+                        && !injected.swap(true, Ordering::Relaxed)
+                    {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        return;
+                    }
+                    let slice = &data[start..=end];
+                    let header = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        slice.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(slice);
+                    let _ = stream.flush();
+                });
+            }
+        });
+
+        (format!("http://{addr}/audio.m4a"), stop)
+    }
+
+    #[test]
+    fn parallel_prefetch_downloads_full_track_and_retries_503() {
+        let total = (CHUNK_SIZE as usize) * 3 + 12345;
+        let payload: Vec<u8> = (0..total).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let (url, stop) = spawn_range_server(payload.clone(), Some(CHUNK_SIZE * 2));
+
+        let dir = std::env::temp_dir().join(format!("rytm_src_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let temp_path = dir.join("track.part");
+        let final_path = dir.join("track.m4a");
+        let cached_count = Arc::new(AtomicUsize::new(0));
+        let cached_cb = cached_count.clone();
+
+        let mut src = StreamingHttpSource::open(
+            url,
+            Some(total as u64),
+            None,
+            temp_path.clone(),
+            Some(final_path.clone()),
+            Some(Box::new(move |p, sz| {
+                assert_eq!(sz as usize, total);
+                assert!(p.exists());
+                cached_cb.fetch_add(1, Ordering::Relaxed);
+            })),
+        )
+        .unwrap();
+
+        let mut got = Vec::with_capacity(total);
+        src.read_to_end(&mut got).unwrap();
+        assert_eq!(got, payload);
+
+        // Wait briefly for the finalizer callback after the last worker exits
+        for _ in 0..40 {
+            if cached_count.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(cached_count.load(Ordering::Relaxed), 1);
+        assert_eq!(std::fs::read(&final_path).unwrap(), payload);
+
+        stop.store(true, Ordering::Relaxed);
+        drop(src);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2944,9 +2944,9 @@ impl App {
                             }
                         }
                     }
-                    // Gapless / Crossfade pre-buffer trigger
+                    // Gapless / Crossfade pre-buffer trigger (25s ahead so the entire next track finishes caching before transition)
                     let preload_window_ms =
-                        ((self.settings.crossfade_secs as u64) + 5).max(15) * 1000;
+                        ((self.settings.crossfade_secs as u64) + 10).max(25) * 1000;
                     if self.duration_ms > 0
                         && self.duration_ms.saturating_sub(self.position_ms) <= preload_window_ms
                     {
