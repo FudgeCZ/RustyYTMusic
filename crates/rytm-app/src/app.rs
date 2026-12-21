@@ -2629,13 +2629,17 @@ impl App {
         .height(Length::Fill);
 
         let center_pane: Element<'_, Message> = if self.now_playing_open {
-            stack![
-                main_panel,
-                views::now_playing::view(self),
-            ]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            if self.anim.now_playing_open_t >= 0.995 {
+                views::now_playing::view(self)
+            } else {
+                stack![
+                    main_panel,
+                    iced::widget::opaque(views::now_playing::view(self)),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+            }
         } else {
             main_panel.into()
         };
@@ -2662,11 +2666,11 @@ impl App {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        let mut layers = stack![shell];
-
-        if self.zen_mode {
-            layers = layers.push(views::now_playing::zen_view(self));
-        }
+        let mut layers = if self.zen_mode {
+            stack![views::now_playing::zen_view(self)]
+        } else {
+            stack![shell]
+        };
 
         if let Some(overlay) = views::modals::overlay_view(self) {
             layers = layers.push(overlay);
