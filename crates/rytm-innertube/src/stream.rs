@@ -56,6 +56,33 @@ impl StreamResolver {
         }
     }
 
+    /// Resolves directly via `yt-dlp` when available (used on mid-song 403/1MB-cutoff reconnects
+    /// so playback resumes cleanly instead of hitting the same Innertube client cutoff twice).
+    pub async fn resolve_prefer_yt_dlp(
+        &self,
+        video_id: &str,
+        quality: AudioQuality,
+    ) -> Result<ResolvedStream> {
+        self.invalidate(video_id, quality);
+        if self.allow_yt_dlp {
+            match self.resolve_via_yt_dlp(video_id, quality).await {
+                Ok(stream) => {
+                    let cache_key = (video_id.to_string(), Self::quality_key(quality));
+                    if let Ok(mut guard) = self.url_cache.lock() {
+                        guard.insert(cache_key, (stream.clone(), Instant::now()));
+                    }
+                    info!(
+                        "Resolved reconnect stream for {video_id} via yt-dlp ({} bps)",
+                        stream.bitrate
+                    );
+                    return Ok(stream);
+                }
+                Err(e) => warn!("yt-dlp reconnect failed for {video_id}, falling back to Innertube: {e}"),
+            }
+        }
+        self.resolve(video_id, quality).await
+    }
+
     fn quality_key(quality: AudioQuality) -> u8 {
         match quality {
             AudioQuality::Low => 0,
@@ -177,25 +204,36 @@ impl StreamResolver {
         if len <= 256 * 1024 {
             return true;
         }
-        let start = len.saturating_sub(16_384);
-        let end = len.saturating_sub(1);
         let ua = stream
             .user_agent
             .as_deref()
             .unwrap_or("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
-        match self
-            .client
-            .http()
-            .get(&stream.url)
-            .header("User-Agent", ua)
-            .header("Range", format!("bytes={start}-{end}"))
-            .timeout(Duration::from_millis(2500))
-            .send()
-            .await
-        {
-            Ok(resp) => resp.status().is_success(),
-            Err(_) => false,
+
+        // Probe right past YouTube's classic 1 MiB (~1:04) cutoff AND the trailing tail in parallel!
+        let tail_start = len.saturating_sub(16_384);
+        let tail_end = len.saturating_sub(1);
+        let mut ranges = vec![(tail_start, tail_end)];
+        if len > 1_100_000 {
+            // 1,048,576 .. 1,064,959 catches URLs that serve the first 1 MiB and 403 at chunk 2 (1:04).
+            ranges.push((1_048_576, 1_064_959));
         }
+
+        for (start, end) in ranges {
+            match self
+                .client
+                .http()
+                .get(&stream.url)
+                .header("User-Agent", ua)
+                .header("Range", format!("bytes={start}-{end}"))
+                .timeout(Duration::from_millis(2500))
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     async fn resolve_via_innertube(

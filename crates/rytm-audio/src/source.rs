@@ -364,7 +364,9 @@ fn run_prefetch_worker(
         }
     }
 
-    if is_last && cancelled.load(Ordering::Relaxed) && final_cache_path.as_ref() != Some(&temp_path)
+    if is_last
+        && (cancelled.load(Ordering::Relaxed) || should_finalize)
+        && final_cache_path.as_ref() != Some(&temp_path)
     {
         let _ = std::fs::remove_file(&temp_path);
     }
@@ -429,8 +431,16 @@ fn fetch_chunk_with_retries(
                 thread::sleep(std::time::Duration::from_millis(backoff_ms));
             }
             Err(e) => {
-                attempt += 1;
+                // Fail fast on permanent HTTP auth/gone errors (403/410) so reconnect swaps immediately to yt-dlp
+                let is_fatal_http = e
+                    .status()
+                    .map(|s| s == reqwest::StatusCode::FORBIDDEN || s == reqwest::StatusCode::GONE)
+                    .unwrap_or(false);
                 last_err = format!("Range {cursor}-{end} failed: {e}");
+                if is_fatal_http {
+                    return Err(last_err);
+                }
+                attempt += 1;
                 if attempt < 5 {
                     let backoff_ms = (250u64 * (1u64 << attempt.min(3))).min(2000);
                     thread::sleep(std::time::Duration::from_millis(backoff_ms));

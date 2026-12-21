@@ -1248,12 +1248,28 @@ impl App {
             }
             Message::StartRadio(track) => {
                 self.context_menu = None;
-                self.queue.play_track(
-                    track.clone(),
-                    Some(format!("Radio • {}", track.title)),
-                );
-                self.queue.context_queue.clear();
-                self.start_current_track(0)
+                let same_current = self
+                    .queue
+                    .current
+                    .as_ref()
+                    .map(|t| t.video_id.as_str())
+                    == Some(track.video_id.as_str())
+                    && self.playback_state != PlaybackState::Stopped;
+                if same_current {
+                    // Keep the current song playing smoothly without restarting from 0:00!
+                    self.queue.context_label = Some(format!("Radio • {}", track.title));
+                    self.queue.context_queue.clear();
+                    self.preloaded_video_id = None;
+                    self.show_toast(format!("Starting Radio from {}", track.title));
+                    self.spawn_radio_fetch(track.video_id)
+                } else {
+                    self.queue.play_track(
+                        track.clone(),
+                        Some(format!("Radio • {}", track.title)),
+                    );
+                    self.queue.context_queue.clear();
+                    self.start_current_track(0)
+                }
             }
             Message::TogglePlayPause => {
                 self.last_anim_instant = Instant::now();
@@ -2851,26 +2867,7 @@ impl App {
 
         // Fetch Up Next Radio + Song/Video counterpart
         if self.queue.needs_radio_refill() || track.counterpart_video_id.is_none() {
-            self.related_tracks.clear();
-            self.related_loading = true;
-            self.radio_fetching_for = Some(track.video_id.clone());
-            let client = self.client.clone();
-            let vid = track.video_id.clone();
-            tasks.push(Task::perform(
-                async move {
-                    let (tracks, counterpart, related_browse_id) = client
-                        .get_next_full(&vid, None)
-                        .await
-                        .unwrap_or_default();
-                    Message::RadioLoaded {
-                        for_video_id: vid,
-                        tracks,
-                        counterpart_video_id: counterpart,
-                        related_browse_id,
-                    }
-                },
-                |m| m,
-            ));
+            tasks.push(self.spawn_radio_fetch(track.video_id.clone()));
         }
 
         // Ensure current track artwork is downloaded + lazy blur backdrop + smart prefetch next 2 tracks
@@ -2889,7 +2886,39 @@ impl App {
         Task::batch(tasks)
     }
 
+    fn spawn_radio_fetch(&mut self, vid: String) -> Task<Message> {
+        self.related_tracks.clear();
+        self.related_loading = true;
+        self.radio_fetching_for = Some(vid.clone());
+        let client = self.client.clone();
+        Task::perform(
+            async move {
+                let (tracks, counterpart, related_browse_id) = client
+                    .get_next_full(&vid, None)
+                    .await
+                    .unwrap_or_default();
+                Message::RadioLoaded {
+                    for_video_id: vid,
+                    tracks,
+                    counterpart_video_id: counterpart,
+                    related_browse_id,
+                }
+            },
+            |m| m,
+        )
+    }
+
     fn resolve_stream_task(&self, track: &Track, start_ms: u64, preload: bool) -> Task<Message> {
+        self.resolve_stream_task_mode(track, start_ms, preload, false)
+    }
+
+    fn resolve_stream_task_mode(
+        &self,
+        track: &Track,
+        start_ms: u64,
+        preload: bool,
+        prefer_yt_dlp: bool,
+    ) -> Task<Message> {
         let vid = track.video_id.clone();
         let dur_hint = track.duration_ms;
 
@@ -2926,9 +2955,12 @@ impl App {
         let quality = self.settings.audio_quality;
         Task::perform(
             async move {
-                let res = resolver
-                    .resolve(&vid, quality)
-                    .await
+                let resolved = if prefer_yt_dlp {
+                    resolver.resolve_prefer_yt_dlp(&vid, quality).await
+                } else {
+                    resolver.resolve(&vid, quality).await
+                };
+                let res = resolved
                     .map(|s| ResolvedAudioReady::Remote {
                         url: s.url,
                         content_length: s.content_length,
@@ -3166,7 +3198,7 @@ impl App {
                             .invalidate(&video_id, self.settings.audio_quality);
                         self.playback_state = PlaybackState::Loading;
                         self.show_toast(format!("Stream interrupted — reconnecting ({attempt}/2)…"));
-                        tasks.push(self.resolve_stream_task(&cur, position_ms, false));
+                        tasks.push(self.resolve_stream_task_mode(&cur, position_ms, false, true));
                     } else {
                         warn!(
                             "Mid-song stream failed permanently for {video_id} at {position_ms}ms: {error}"
