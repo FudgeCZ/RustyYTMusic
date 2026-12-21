@@ -46,7 +46,8 @@ impl StreamingHttpSource {
             .unwrap_or_else(|| "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string());
         let client = Client::builder()
             .user_agent(ua)
-            .timeout(std::time::Duration::from_secs(20))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(25))
             .build()?;
 
         // Probe first chunk (or HEAD) to learn exact content length immediately
@@ -175,41 +176,85 @@ impl StreamingHttpSource {
 
                         let start = (idx as u64) * CHUNK_SIZE;
                         let end = ((start + CHUNK_SIZE) - 1).min(total_len.saturating_sub(1));
-                        let mut attempt = 0;
+                        if start > end {
+                            let mut st = bg_shared.0.lock().unwrap();
+                            st.downloaded_chunks[idx] = true;
+                            bg_shared.1.notify_all();
+                            continue;
+                        }
+                        let mut cursor = start;
+                        let mut attempt = 0u32;
+                        let mut last_err = String::new();
                         let mut ok = false;
-                        while attempt < 3 && !bg_cancelled.load(Ordering::Relaxed) {
-                            attempt += 1;
+                        while attempt < 5 && !bg_cancelled.load(Ordering::Relaxed) {
                             let res = client
                                 .get(&url)
-                                .header(RANGE, format!("bytes={start}-{end}"))
+                                .header(RANGE, format!("bytes={cursor}-{end}"))
                                 .send()
                                 .and_then(|r| r.error_for_status())
-                                .and_then(|r| r.bytes());
+                                .and_then(|r| {
+                                    if cursor > 0 && r.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                                        return Ok(None);
+                                    }
+                                    r.bytes().map(Some)
+                                });
                             match res {
-                                Ok(bytes) => {
-                                    if out.seek(SeekFrom::Start(start)).is_ok()
-                                        && out.write_all(&bytes).is_ok()
+                                Ok(Some(bytes)) if !bytes.is_empty() => {
+                                    let expected = (end - cursor + 1) as usize;
+                                    let to_write = bytes.len().min(expected);
+                                    if let Err(e) = out
+                                        .seek(SeekFrom::Start(cursor))
+                                        .and_then(|_| out.write_all(&bytes[..to_write]))
+                                        .and_then(|_| out.flush())
                                     {
-                                        let _ = out.flush();
+                                        attempt += 1;
+                                        last_err = format!("Disk write failed at {cursor}: {e}");
+                                        thread::sleep(std::time::Duration::from_millis(200));
+                                        continue;
+                                    }
+                                    cursor += to_write as u64;
+                                    if cursor > end {
                                         let mut st = bg_shared.0.lock().unwrap();
                                         st.downloaded_chunks[idx] = true;
                                         bg_shared.1.notify_all();
                                         ok = true;
                                         break;
                                     }
+                                    // Short partial 206 response — keep fetching the remainder of this chunk
+                                    attempt = 0;
+                                }
+                                Ok(None) => {
+                                    attempt += 1;
+                                    last_err = format!("Server ignored Range header for {cursor}-{end}");
+                                    let backoff_ms = (250u64 * (1u64 << attempt.min(3))).min(2000);
+                                    thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                                }
+                                Ok(Some(_)) => {
+                                    attempt += 1;
+                                    last_err = format!("Empty body for range {cursor}-{end}");
+                                    let backoff_ms = (250u64 * (1u64 << attempt.min(3))).min(2000);
+                                    thread::sleep(std::time::Duration::from_millis(backoff_ms));
                                 }
                                 Err(e) => {
-                                    if attempt >= 3 {
-                                        let mut st = bg_shared.0.lock().unwrap();
-                                        st.failed = Some(format!("Range {start}-{end} failed: {e}"));
-                                        bg_shared.1.notify_all();
-                                        return;
+                                    attempt += 1;
+                                    last_err = format!("Range {cursor}-{end} failed: {e}");
+                                    if attempt < 5 {
+                                        let backoff_ms = (250u64 * (1u64 << attempt.min(3))).min(2000);
+                                        thread::sleep(std::time::Duration::from_millis(backoff_ms));
                                     }
-                                    thread::sleep(std::time::Duration::from_millis(250));
                                 }
                             }
                         }
                         if !ok {
+                            if !bg_cancelled.load(Ordering::Relaxed) {
+                                let mut st = bg_shared.0.lock().unwrap();
+                                st.failed = Some(if last_err.is_empty() {
+                                    format!("Range {start}-{end} aborted")
+                                } else {
+                                    last_err
+                                });
+                                bg_shared.1.notify_all();
+                            }
                             return;
                         }
                     }

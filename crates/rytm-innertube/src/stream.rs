@@ -48,6 +48,14 @@ impl StreamResolver {
         self.allow_yt_dlp = allow;
     }
 
+    /// Evicts a cached stream URL (e.g. after a mid-song HTTP drop/403) so the next resolve fetches a fresh URL.
+    pub fn invalidate(&self, video_id: &str, quality: AudioQuality) {
+        let cache_key = (video_id.to_string(), Self::quality_key(quality));
+        if let Ok(mut guard) = self.url_cache.lock() {
+            guard.remove(&cache_key);
+        }
+    }
+
     fn quality_key(quality: AudioQuality) -> u8 {
         match quality {
             AudioQuality::Low => 0,

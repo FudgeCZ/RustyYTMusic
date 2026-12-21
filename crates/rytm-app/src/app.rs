@@ -121,6 +121,8 @@ pub struct App {
     pub lyrics_loading: bool,
     pub lyrics_offset_ms: i64,
     preloaded_video_id: Option<String>,
+    stream_retry_for: Option<String>,
+    stream_retry_count: u8,
     radio_fetching_for: Option<String>,
     pub related_tracks: Vec<Track>,
     pub related_loading: bool,
@@ -285,6 +287,8 @@ impl App {
             lyrics_loading: false,
             lyrics_offset_ms: 0,
             preloaded_video_id: None,
+            stream_retry_for: None,
+            stream_retry_count: 0,
             radio_fetching_for: None,
             related_tracks: Vec::new(),
             related_loading: false,
@@ -1401,8 +1405,11 @@ impl App {
                                 loudness_db,
                                 duration_ms,
                             } => {
+                                use std::sync::atomic::{AtomicU64, Ordering};
+                                static TEMP_PART_SEQ: AtomicU64 = AtomicU64::new(1);
+                                let seq = TEMP_PART_SEQ.fetch_add(1, Ordering::Relaxed);
                                 let temp_path = self.paths.audio_cache_dir.join(format!(
-                                    "{video_id}_{}.part",
+                                    "{video_id}_{}_{seq}.part",
                                     std::process::id()
                                 ));
                                 let final_cache_path = Some(
@@ -1422,7 +1429,14 @@ impl App {
                         };
 
                         if preload {
-                            self.audio.send(AudioCommand::PreloadNext { spec });
+                            if self
+                                .queue
+                                .peek_next()
+                                .map(|t| t.video_id.as_str())
+                                == Some(video_id.as_str())
+                            {
+                                self.audio.send(AudioCommand::PreloadNext { spec });
+                            }
                         } else if self
                             .queue
                             .current
@@ -2696,6 +2710,8 @@ impl App {
         self.duration_ms = track.duration_ms;
         self.playback_state = PlaybackState::Loading;
         self.preloaded_video_id = None;
+        self.stream_retry_for = Some(track.video_id.clone());
+        self.stream_retry_count = 0;
         self.lyrics_offset_ms = self.db.get_lyrics_offset(&track.video_id);
         self.last_scrolled_lyric_key = None;
         self.lyrics_content_h = 0.0;
@@ -2955,9 +2971,18 @@ impl App {
                         self.audio.send(AudioCommand::Pause);
                         self.show_toast("Sleep Timer paused at end of track".into());
                     }
-                    // Advance queue cleanly to match preloaded track
+                    // Guard against stale preloaded transitions if queue changed while playing
+                    let expected_next = self.queue.peek_next().map(|t| t.video_id.clone());
+                    if expected_next.as_deref() != Some(video_id.as_str()) {
+                        warn!(
+                            "Ignoring mismatched preloaded transition {video_id} (expected {expected_next:?})"
+                        );
+                        continue;
+                    }
                     let _ = self.queue.next_track(false);
                     self.preloaded_video_id = None;
+                    self.stream_retry_for = Some(video_id.clone());
+                    self.stream_retry_count = 0;
                     self.position_ms = 0;
                     if let Some(cur) = self.queue.current.clone() {
                         if cur.video_id == video_id {
@@ -3004,12 +3029,54 @@ impl App {
                         }
                     }
                 }
-                AudioEvent::TrackEnded { .. } => {
+                AudioEvent::TrackEnded { video_id } => {
+                    // Ignore stale TrackEnded events from a previous track after user switched songs
+                    if self.queue.current.as_ref().map(|t| t.video_id.as_str())
+                        != Some(video_id.as_str())
+                    {
+                        warn!("Ignoring stale TrackEnded for {video_id}");
+                        continue;
+                    }
                     if self.sleep_end_of_track {
                         self.sleep_end_of_track = false;
                         self.show_toast("Sleep Timer paused at end of track".into());
                     } else if self.queue.next_track(false).is_some() {
                         tasks.push(self.start_current_track(0));
+                    }
+                }
+                AudioEvent::StreamFailed {
+                    video_id,
+                    position_ms,
+                    error,
+                } => {
+                    let Some(cur) = self.queue.current.clone() else {
+                        continue;
+                    };
+                    if cur.video_id != video_id {
+                        warn!("Ignoring stale StreamFailed for {video_id}: {error}");
+                        continue;
+                    }
+                    if self.stream_retry_for.as_deref() != Some(video_id.as_str()) {
+                        self.stream_retry_for = Some(video_id.clone());
+                        self.stream_retry_count = 0;
+                    }
+                    if self.stream_retry_count < 2 {
+                        self.stream_retry_count += 1;
+                        let attempt = self.stream_retry_count;
+                        warn!(
+                            "Mid-song stream error for {video_id} at {position_ms}ms ({error}) — auto-reconnecting (attempt {attempt}/2)"
+                        );
+                        self.stream_resolver
+                            .invalidate(&video_id, self.settings.audio_quality);
+                        self.playback_state = PlaybackState::Loading;
+                        self.show_toast(format!("Stream interrupted — reconnecting ({attempt}/2)…"));
+                        tasks.push(self.resolve_stream_task(&cur, position_ms, false));
+                    } else {
+                        warn!(
+                            "Mid-song stream failed permanently for {video_id} at {position_ms}ms: {error}"
+                        );
+                        self.playback_state = PlaybackState::Stopped;
+                        self.show_toast(format!("Playback interrupted: {error}"));
                     }
                 }
                 AudioEvent::StreamCached {

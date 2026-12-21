@@ -116,6 +116,12 @@ pub enum AudioEvent {
     TrackEnded {
         video_id: String,
     },
+    /// Fired when the active stream dropped or failed mid-track (so the app can reconnect & resume at `position_ms` instead of skipping)
+    StreamFailed {
+        video_id: String,
+        position_ms: u64,
+        error: String,
+    },
     /// Fired when an HTTP stream finished writing through to disk cache
     StreamCached {
         video_id: String,
@@ -136,6 +142,7 @@ struct Deck {
     pcm_queue: VecDeque<f32>, // interleaved stereo f32 at deck.sample_rate
     interleaved_scratch: Vec<f32>,
     eof: bool,
+    stream_error: Option<String>,
     decoded_frames: u64,
     /// Fractional sample phase for resampling + playback speed
     resample_phase: f64,
@@ -250,6 +257,7 @@ impl Deck {
             pcm_queue: VecDeque::with_capacity(16384),
             interleaved_scratch: Vec::with_capacity(8192),
             eof: false,
+            stream_error: None,
             decoded_frames: 0,
             resample_phase: 0.0,
             last_l: 0.0,
@@ -274,6 +282,7 @@ impl Deck {
             self.decoder.reset();
             self.pcm_queue.clear();
             self.eof = false;
+            self.stream_error = None;
             self.decoded_frames = (target_ms * self.sample_rate as u64) / 1000;
             self.resample_phase = 0.0;
         }
@@ -316,23 +325,41 @@ impl Deck {
                             self.decoded_frames += frames as u64;
                         }
                         Err(SymphoniaError::DecodeError(_)) => continue,
-                        Err(_) => {
+                        Err(e) => {
+                            let pos = self.position_ms();
+                            warn!("Audio decode error for {} at {pos}ms/{}ms: {e}", self.video_id, self.duration_ms);
+                            self.stream_error = Some(format!("Decode error: {e}"));
                             self.eof = true;
                             break;
                         }
                     }
                 }
                 Ok(None) => {
+                    let pos = self.position_ms();
+                    let rem = self.duration_ms.saturating_sub(pos);
+                    if self.duration_ms > 15_000 && rem > 10_000 {
+                        warn!("Premature EOF for {} at {pos}ms/{}ms (rem {rem}ms)", self.video_id, self.duration_ms);
+                        self.stream_error = Some("Stream ended unexpectedly before track finished".into());
+                    }
                     self.eof = true;
                     break;
                 }
                 Err(SymphoniaError::IoError(ref e))
                     if e.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
+                    let pos = self.position_ms();
+                    let rem = self.duration_ms.saturating_sub(pos);
+                    if self.duration_ms > 15_000 && rem > 10_000 {
+                        warn!("Premature UnexpectedEof for {} at {pos}ms/{}ms (rem {rem}ms)", self.video_id, self.duration_ms);
+                        self.stream_error = Some("Audio connection closed unexpectedly".into());
+                    }
                     self.eof = true;
                     break;
                 }
-                Err(_) => {
+                Err(e) => {
+                    let pos = self.position_ms();
+                    warn!("Audio stream I/O error for {} at {pos}ms/{}ms: {e}", self.video_id, self.duration_ms);
+                    self.stream_error = Some(format!("Stream read failed: {e}"));
                     self.eof = true;
                     break;
                 }
@@ -606,6 +633,7 @@ fn run_audio_thread(
                 let mut produced = Vec::with_capacity(need_frames * 2);
                 let mut transitioned_vid: Option<String> = None;
                 let mut ended_vid: Option<String> = None;
+                let mut failed_info: Option<(String, u64, String)> = None;
 
                 if let Some(deck) = active_deck.as_mut() {
                     let cf_ms = (crossfade_secs as u64) * 1000;
@@ -635,19 +663,28 @@ fn run_audio_thread(
                                 produced.push(pr);
                             }
                             None => {
-                                if let Some(nd) = next_deck.take() {
-                                    transitioned_vid = Some(nd.video_id.clone());
-                                    dsp.track_loudness_db = nd.loudness_db;
-                                    *deck = nd;
-                                    // Immediately pull first frame from new deck (true gapless!)
-                                    if let Some((l, r)) = deck.next_resampled_frame(out_sr, speed) {
-                                        let (pl, pr) = dsp.process_stereo(l, r);
-                                        produced.push(pl);
-                                        produced.push(pr);
-                                    }
-                                } else if deck.is_finished() {
-                                    ended_vid = Some(deck.video_id.clone());
+                                if let Some(err) = deck.stream_error.take() {
+                                    failed_info = Some((
+                                        deck.video_id.clone(),
+                                        deck.position_ms(),
+                                        err,
+                                    ));
                                     break;
+                                } else if deck.is_finished() {
+                                    if let Some(nd) = next_deck.take() {
+                                        transitioned_vid = Some(nd.video_id.clone());
+                                        dsp.track_loudness_db = nd.loudness_db;
+                                        *deck = nd;
+                                        // Immediately pull first frame from new deck (true gapless!)
+                                        if let Some((l, r)) = deck.next_resampled_frame(out_sr, speed) {
+                                            let (pl, pr) = dsp.process_stereo(l, r);
+                                            produced.push(pl);
+                                            produced.push(pr);
+                                        }
+                                    } else {
+                                        ended_vid = Some(deck.video_id.clone());
+                                        break;
+                                    }
                                 } else {
                                     break;
                                 }
@@ -664,7 +701,17 @@ fn run_audio_thread(
                     q.extend(produced);
                 }
 
-                if let Some(vid) = transitioned_vid {
+                if let Some((vid, pos_ms, error)) = failed_info {
+                    active_deck = None;
+                    state = PlaybackState::Loading;
+                    playing_flag.store(false, Ordering::Relaxed);
+                    let _ = event_tx.send(AudioEvent::StateChanged(state));
+                    let _ = event_tx.send(AudioEvent::StreamFailed {
+                        video_id: vid,
+                        position_ms: pos_ms,
+                        error,
+                    });
+                } else if let Some(vid) = transitioned_vid {
                     let _ = event_tx.send(AudioEvent::TransitionedToPreloaded { video_id: vid });
                 } else if let Some(vid) = ended_vid {
                     active_deck = None;
