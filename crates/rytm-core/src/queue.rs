@@ -96,7 +96,7 @@ impl PlaybackQueue {
         self.priority_queue.push_front(track);
     }
 
-    /// Append autoplay/radio tracks to context queue without duplicating existing video IDs.
+    /// Append autoplay/radio tracks to context queue without duplicating existing, queued, or history video IDs.
     pub fn append_radio_tracks(&mut self, tracks: Vec<Track>) {
         let cur_id = self.current.as_ref().map(|t| t.video_id.as_str());
         for track in tracks {
@@ -108,7 +108,8 @@ impl PlaybackQueue {
                 || self
                     .priority_queue
                     .iter()
-                    .any(|t| t.video_id == track.video_id);
+                    .any(|t| t.video_id == track.video_id)
+                || self.history.iter().any(|t| t.video_id == track.video_id);
             if !dup {
                 self.context_queue.push_back(track);
             }
@@ -300,6 +301,18 @@ impl PlaybackQueue {
                 {
                     let rest: Vec<Track> = self.original_context[pos + 1..].to_vec();
                     self.context_queue = VecDeque::from(rest);
+                } else {
+                    // Current track came from priority/radio queue: keep remaining original context
+                    // items not already in history in their original order.
+                    let played: std::collections::HashSet<&str> =
+                        self.history.iter().map(|t| t.video_id.as_str()).collect();
+                    let rest: Vec<Track> = self
+                        .original_context
+                        .iter()
+                        .filter(|t| !played.contains(t.video_id.as_str()))
+                        .cloned()
+                        .collect();
+                    self.context_queue = VecDeque::from(rest);
                 }
             }
         }
@@ -437,5 +450,58 @@ mod tests {
 
         q.repeat = RepeatMode::All;
         assert_eq!(q.next_track(false).unwrap().video_id, "1");
+    }
+
+    #[test]
+    fn append_radio_tracks_excludes_history_and_duplicates() {
+        let mut q = PlaybackQueue::default();
+        q.play_context(vec![dummy_track("A"), dummy_track("B")], 0, None);
+        q.next_track(false); // current = B, history = [A]
+        q.add_to_queue(dummy_track("P"));
+
+        q.append_radio_tracks(vec![
+            dummy_track("A"), // in history -> skip
+            dummy_track("B"), // current -> skip
+            dummy_track("P"), // in priority -> skip
+            dummy_track("R1"),
+            dummy_track("R1"), // duplicate in batch -> skip
+            dummy_track("R2"),
+        ]);
+
+        let ids: Vec<&str> = q.context_queue.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["R1", "R2"]);
+    }
+
+    #[test]
+    fn repeat_all_shuffle_matches_peek_next() {
+        let mut q = PlaybackQueue::default();
+        let list: Vec<Track> = (1..=5).map(|i| dummy_track(&i.to_string())).collect();
+        q.play_context(list, 0, None);
+        q.repeat = RepeatMode::All;
+        q.set_shuffle(true);
+        // Drain remaining context so next_track wraps via RepeatMode::All
+        while !q.context_queue.is_empty() {
+            q.next_track(false);
+        }
+        let peeked = q.peek_next().unwrap().video_id.clone();
+        let actual = q.next_track(false).unwrap().video_id.clone();
+        assert_eq!(peeked, actual);
+        assert_eq!(actual, "1");
+    }
+
+    #[test]
+    fn unshuffle_when_current_from_priority_restores_unplayed_context() {
+        let mut q = PlaybackQueue::default();
+        q.play_context(
+            vec![dummy_track("1"), dummy_track("2"), dummy_track("3")],
+            0,
+            None,
+        );
+        q.set_shuffle(true);
+        q.add_to_queue(dummy_track("PRIORITY"));
+        q.next_track(false); // current = PRIORITY, history = [1]
+        q.set_shuffle(false);
+        let ids: Vec<&str> = q.context_queue.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["2", "3"]);
     }
 }

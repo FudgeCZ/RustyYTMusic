@@ -44,7 +44,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         space::vertical().height(8),
     ]
     .spacing(4)
-    .width(Length::Fixed(230.0));
+    .width(Length::Fixed(200.0));
 
     for (cat, label, icon_el) in cats {
         let active = q.is_empty() && app.settings_cat == cat;
@@ -293,12 +293,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         SettingsCategory::Animations,
         "animation motion reduce speed crossfade ambient breathing album art visualizer eq spectrum bars mirror wave blocks rainbow sensitivity peak decay player bar smooth scroll inertia damping",
     ) {
-        let mut style_row = row![
-            text("Visualizer Style").size(13).color(TEXT_SECONDARY),
-            space::horizontal(),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        let mut style_row = row![].spacing(6).align_y(Alignment::Center);
         for st in rytm_core::VisualizerStyle::all() {
             style_row = style_row.push(pill_choice(
                 pal.accent,
@@ -308,12 +303,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             ));
         }
 
-        let mut color_row = row![
-            text("Visualizer Color").size(13).color(TEXT_SECONDARY),
-            space::horizontal(),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        let mut color_row = row![].spacing(6).align_y(Alignment::Center);
         for cm in rytm_core::VisualizerColorMode::all() {
             color_row = color_row.push(pill_choice(
                 pal.accent,
@@ -349,7 +339,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 preview_peaks,
                 viz_accent,
                 true,
-                460.0,
+                320.0,
                 s.visualizer_height.clamp(24, 72) as f32,
             )
             .with_config(
@@ -362,8 +352,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .view(),
         )
         .width(Length::Fill)
+        .clip(true)
         .align_x(Alignment::Center)
-        .padding([14, 16])
+        .padding([12, 10])
         .style(|_| container::Style {
             background: Some(iced::Background::Color(iced::Color::from_rgba(0.0, 0.0, 0.0, 0.28))),
             border: iced::Border {
@@ -380,8 +371,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
             column![
                 setting_toggle(pal.accent, "Enable real-time FFT spectrum & active EQ bars", s.visualizer_bars_enabled, Message::ToggleVisualizerBars),
                 preview_box,
-                style_row,
-                color_row,
+                text("Visualizer Style").size(12.5).color(TEXT_SECONDARY),
+                crate::widgets::smooth_h(
+                    scrollable(style_row)
+                        .style(theme::subtle_scrollable_style)
+                        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                ),
+                text("Visualizer Color").size(12.5).color(TEXT_SECONDARY),
+                crate::widgets::smooth_h(
+                    scrollable(color_row)
+                        .style(theme::subtle_scrollable_style)
+                        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                ),
                 setting_slider(
                     pal.accent,
                     format!("Bar Count / Density ({})", s.visualizer_bar_count),
@@ -420,12 +421,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .spacing(12),
         ));
 
-        let mut motion_row = row![
-            text("Motion Feel").size(13).color(TEXT_SECONDARY),
-            space::horizontal(),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        let mut motion_row = row![].spacing(6).align_y(Alignment::Center);
         for mp in rytm_core::MotionPreset::all() {
             motion_row = motion_row.push(pill_choice(
                 pal.accent,
@@ -461,7 +457,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
             "Animations & Smooth Scrolling",
             column![
                 setting_toggle(pal.accent, "Enable smooth UI animations (disable to Reduce Motion)", s.animations_enabled, Message::ToggleAnimationsEnabled),
-                motion_row,
+                text("Motion Feel").size(12.5).color(TEXT_SECONDARY),
+                crate::widgets::smooth_h(
+                    scrollable(motion_row)
+                        .style(theme::subtle_scrollable_style)
+                        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                ),
                 motion_preview_box,
                 setting_slider(
                     pal.accent,
@@ -490,15 +491,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     0.05_f32,
                     Message::SetBassReactiveIntensity,
                 ),
-                row![
-                    text("Mini Player Mode").size(13).color(TEXT_SECONDARY),
-                    space::horizontal(),
-                    pill_choice(pal.accent, s.mini_player_mode == rytm_core::MiniPlayerMode::Compact, "Compact", Message::SetMiniPlayerMode(rytm_core::MiniPlayerMode::Compact)),
-                    pill_choice(pal.accent, s.mini_player_mode == rytm_core::MiniPlayerMode::Expanded, "Expanded", Message::SetMiniPlayerMode(rytm_core::MiniPlayerMode::Expanded)),
-                    pill_choice(pal.accent, s.mini_player_mode == rytm_core::MiniPlayerMode::LyricPill, "Lyric Pill", Message::SetMiniPlayerMode(rytm_core::MiniPlayerMode::LyricPill)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
+                text("Mini Player Mode").size(12.5).color(TEXT_SECONDARY),
+                crate::widgets::smooth_h(
+                    scrollable(
+                        row![
+                            pill_choice(pal.accent, s.mini_player_mode == rytm_core::MiniPlayerMode::Compact, "Compact", Message::SetMiniPlayerMode(rytm_core::MiniPlayerMode::Compact)),
+                            pill_choice(pal.accent, s.mini_player_mode == rytm_core::MiniPlayerMode::Expanded, "Expanded", Message::SetMiniPlayerMode(rytm_core::MiniPlayerMode::Expanded)),
+                            pill_choice(pal.accent, s.mini_player_mode == rytm_core::MiniPlayerMode::LyricPill, "Lyric Pill", Message::SetMiniPlayerMode(rytm_core::MiniPlayerMode::LyricPill)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .style(theme::subtle_scrollable_style)
+                    .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                ),
                 setting_toggle(pal.accent, "Subtle album art breathing glow in Now Playing", s.album_art_breathing, Message::ToggleArtBreathing),
                 rule::horizontal(1).style(theme::hairline_rule_style),
                 setting_toggle(pal.accent, "Smooth inertia scrolling everywhere (mouse wheel & trackpad)", s.smooth_scroll_enabled, Message::ToggleSmoothScroll),
@@ -570,7 +576,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
 
         let speeds = [0.75_f32, 1.0, 1.25, 1.5, 2.0];
-        let mut speed_row = row![text("Default Speed").size(13).color(TEXT_SECONDARY), space::horizontal()].spacing(6).align_y(Alignment::Center);
+        let mut speed_row = row![].spacing(6).align_y(Alignment::Center);
         for sp in speeds {
             speed_row = speed_row.push(
                 button(text(format!("{sp}×")).size(11.5).font(theme::font_medium()))
@@ -612,7 +618,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     1.0_f32,
                     Message::SetTargetLufs,
                 ),
-                speed_row,
+                text("Default Speed").size(12.5).color(TEXT_SECONDARY),
+                crate::widgets::smooth_h(
+                    scrollable(speed_row)
+                        .style(theme::subtle_scrollable_style)
+                        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                ),
                 setting_toggle(pal.accent, "Autoplay Radio when queue ends", s.autoplay_radio, Message::ToggleAutoplayRadio),
                 setting_toggle(pal.accent, "Auto-managed yt-dlp Fallback (fixes HTTP 403 PO-token gates)", s.yt_dlp_fallback, Message::ToggleYtDlpFallback),
                 rule::horizontal(1).style(theme::hairline_rule_style),
@@ -665,14 +676,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
-                row![
-                    text("Provider Priority").size(13).color(TEXT_SECONDARY),
-                    space::horizontal(),
-                    pill_choice(pal.accent, s.lyrics_provider_priority == LyricsProviderPriority::YouTubeFirst, "YouTube Music First", Message::SetLyricsProviderPriority(LyricsProviderPriority::YouTubeFirst)),
-                    pill_choice(pal.accent, s.lyrics_provider_priority == LyricsProviderPriority::LrcLibFirst, "LRCLIB First", Message::SetLyricsProviderPriority(LyricsProviderPriority::LrcLibFirst)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
+                text("Provider Priority").size(12.5).color(TEXT_SECONDARY),
+                crate::widgets::smooth_h(
+                    scrollable(
+                        row![
+                            pill_choice(pal.accent, s.lyrics_provider_priority == LyricsProviderPriority::YouTubeFirst, "YouTube Music First", Message::SetLyricsProviderPriority(LyricsProviderPriority::YouTubeFirst)),
+                            pill_choice(pal.accent, s.lyrics_provider_priority == LyricsProviderPriority::LrcLibFirst, "LRCLIB First", Message::SetLyricsProviderPriority(LyricsProviderPriority::LrcLibFirst)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .style(theme::subtle_scrollable_style)
+                    .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                ),
                 setting_slider(
                     pal.accent,
                     format!("Global Sync Offset ({:+.2} s)", s.lyrics_global_offset_ms as f32 / 1000.0),
@@ -720,15 +736,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 setting_toggle(pal.accent, "Minimize to System Tray on close", s.minimize_to_tray, Message::ToggleMinimizeToTray),
                 rule::horizontal(1).style(theme::hairline_rule_style),
                 setting_toggle(pal.accent, "Discord Rich Presence", s.discord_rpc_enabled, Message::ToggleDiscordRpc),
-                row![
-                    text("Discord Display Format").size(13).color(TEXT_SECONDARY),
-                    space::horizontal(),
-                    pill_choice(pal.accent, s.discord_rpc_format == DiscordRpcFormat::TitleAndArtist, "Title + Artist", Message::SetDiscordRpcFormat(DiscordRpcFormat::TitleAndArtist)),
-                    pill_choice(pal.accent, s.discord_rpc_format == DiscordRpcFormat::TitleAlbumArtist, "Full", Message::SetDiscordRpcFormat(DiscordRpcFormat::TitleAlbumArtist)),
-                    pill_choice(pal.accent, s.discord_rpc_format == DiscordRpcFormat::Compact, "Compact", Message::SetDiscordRpcFormat(DiscordRpcFormat::Compact)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
+                text("Discord Display Format").size(12.5).color(TEXT_SECONDARY),
+                crate::widgets::smooth_h(
+                    scrollable(
+                        row![
+                            pill_choice(pal.accent, s.discord_rpc_format == DiscordRpcFormat::TitleAndArtist, "Title + Artist", Message::SetDiscordRpcFormat(DiscordRpcFormat::TitleAndArtist)),
+                            pill_choice(pal.accent, s.discord_rpc_format == DiscordRpcFormat::TitleAlbumArtist, "Full", Message::SetDiscordRpcFormat(DiscordRpcFormat::TitleAlbumArtist)),
+                            pill_choice(pal.accent, s.discord_rpc_format == DiscordRpcFormat::Compact, "Compact", Message::SetDiscordRpcFormat(DiscordRpcFormat::Compact)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .style(theme::subtle_scrollable_style)
+                    .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2))),
+                ),
                 rule::horizontal(1).style(theme::hairline_rule_style),
                 setting_toggle(pal.accent, format!("FluentFlyout HTTP Bridge (127.0.0.1:{})", s.bridge_port), s.bridge_enabled, Message::ToggleBridgeEnabled),
                 setting_toggle(pal.accent, "Also bind Pear/th-ch compat port (26538)", s.pear_compat_bridge, Message::TogglePearCompat),
@@ -755,22 +776,26 @@ pub fn view(app: &App) -> Element<'_, Message> {
             column![
                 row![
                     column![
-                        text(if app.account.signed_in {
-                            format!(
-                                "Signed in as {}",
-                                app.account.display_name.as_deref().unwrap_or("Google Account")
-                            )
-                        } else {
-                            "Browsing anonymously (all playback & synced lyrics work logged out)".to_string()
-                        })
+                        text(theme::truncate_ellipsis(
+                            &if app.account.signed_in {
+                                format!(
+                                    "Signed in as {}",
+                                    app.account.display_name.as_deref().unwrap_or("Google Account")
+                                )
+                            } else {
+                                "Browsing anonymously (all playback & synced lyrics work logged out)".to_string()
+                            },
+                            64,
+                        ))
                         .size(13)
                         .color(TEXT_SECONDARY),
                         text("Cookies are encrypted locally with Windows DPAPI (auth.dpapi).")
                             .size(11)
                             .color(TEXT_MUTED),
                     ]
-                    .spacing(2),
-                    space::horizontal(),
+                    .spacing(2)
+                    .clip(true)
+                    .width(Length::Fill),
                     if app.account.signed_in {
                         button(text("Sign Out").size(12).color(TEXT_PRIMARY))
                             .on_press(Message::SignOut)
@@ -783,11 +808,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
                             .padding([6, 14])
                     },
                 ]
+                .spacing(10)
                 .align_y(Alignment::Center),
             ]
             .spacing(10),
         ));
 
+        let data_folder = format!("Data folder: {}", app.paths.root.display());
         body = body.push(section_card(
             pal,
             "Cache & Offline Storage",
@@ -797,17 +824,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         text(format!("LRU Audio Cache: {:.1} MB / {} MB", cache_mb, s.cache_max_mb))
                             .size(13)
                             .color(TEXT_SECONDARY),
-                        text(format!("Data folder: {}", app.paths.root.display()))
+                        text(theme::truncate_ellipsis(&data_folder, 54))
                             .size(11)
+                            .wrapping(text::Wrapping::None)
                             .color(TEXT_MUTED),
                     ]
-                    .spacing(2),
-                    space::horizontal(),
+                    .spacing(2)
+                    .clip(true)
+                    .width(Length::Fill),
                     button(text("Clear Cache").size(12).color(TEXT_PRIMARY))
                         .on_press(Message::ClearAudioCache)
                         .style(theme::pill_button_style(false, pal.accent))
                         .padding([6, 14]),
                 ]
+                .spacing(10)
                 .align_y(Alignment::Center),
                 setting_slider(
                     pal.accent,
@@ -982,12 +1012,11 @@ fn setting_slider<'a>(
     on_change: impl Fn(f32) -> Message + 'a,
 ) -> Element<'a, Message> {
     row![
-        text(label).size(13).color(TEXT_SECONDARY),
-        space::horizontal(),
+        text(label).size(13).color(TEXT_SECONDARY).width(Length::Fill),
         slider(range, value, on_change)
             .step(step)
             .style(theme::accent_slider_style(accent))
-            .width(Length::Fixed(200.0)),
+            .width(Length::Fixed(150.0)),
     ]
     .spacing(12)
     .align_y(Alignment::Center)

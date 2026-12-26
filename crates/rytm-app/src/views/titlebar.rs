@@ -88,7 +88,8 @@ pub fn view<'a>(app: &'a App, main_id: window::Id) -> Element<'a, Message> {
         .align_y(Alignment::Center)
         .padding([0, 14]),
     )
-    .width(Length::Fixed(420.0))
+    .width(Length::Fill)
+    .max_width(420.0)
     .height(Length::Fixed(32.0))
     .align_y(Alignment::Center)
     .style(|_| container::Style {
@@ -271,7 +272,10 @@ pub fn view<'a>(app: &'a App, main_id: window::Id) -> Element<'a, Message> {
         .align_y(Alignment::Center),
         drag_left,
         container(search_box)
+            .width(Length::FillPortion(6))
+            .max_width(420.0)
             .height(Length::Fill)
+            .align_x(Alignment::Center)
             .align_y(Alignment::Center),
         drag_right,
         container(right_items)
@@ -310,8 +314,9 @@ pub fn view<'a>(app: &'a App, main_id: window::Id) -> Element<'a, Message> {
         for sg in app.search_suggestions.iter().take(5) {
             sugg_row = sugg_row.push(
                 button(
-                    text(sg.as_str())
+                    text(theme::truncate_ellipsis(sg, 36))
                         .size(11)
+                        .wrapping(text::Wrapping::None)
                         .font(theme::font_medium())
                         .color(TEXT_PRIMARY),
                 )
@@ -320,7 +325,19 @@ pub fn view<'a>(app: &'a App, main_id: window::Id) -> Element<'a, Message> {
                 .padding([4, 11]),
             );
         }
-        col = col.push(container(sugg_row).padding(Padding::from([4, 16])));
+        col = col.push(
+            container(
+                crate::widgets::smooth_h(
+                    iced::widget::scrollable(sugg_row)
+                        .style(theme::subtle_scrollable_style)
+                        .direction(iced::widget::scrollable::Direction::Horizontal(
+                            iced::widget::scrollable::Scrollbar::new().width(0).scroller_width(0),
+                        )),
+                ),
+            )
+            .padding(Padding::from([4, 16]))
+            .width(Length::Fill),
+        );
     }
 
     container(col)

@@ -170,7 +170,11 @@ impl SmtcController {
         if let Some(bytes) = &meta.thumbnail_bytes {
             if let Some(thumb) = create_stream_thumbnail(bytes) {
                 let _ = updater.SetThumbnail(&thumb);
+            } else {
+                let _ = updater.SetThumbnail(None);
             }
+        } else {
+            let _ = updater.SetThumbnail(None);
         }
         if let Err(e) = updater.Update() {
             warn!("SMTC DisplayUpdater::Update failed: {e}");
@@ -204,10 +208,10 @@ impl SmtcController {
         };
         let zero = TimeSpan { Duration: 0 };
         let pos = TimeSpan {
-            Duration: (position_ms as i64) * 10_000,
+            Duration: (position_ms as i64).saturating_mul(10_000),
         };
         let end = TimeSpan {
-            Duration: (duration_ms.max(position_ms) as i64) * 10_000,
+            Duration: (duration_ms.max(position_ms) as i64).saturating_mul(10_000),
         };
         let _ = props.SetStartTime(zero);
         let _ = props.SetMinSeekTime(zero);

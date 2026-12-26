@@ -31,7 +31,7 @@ impl SelfTestConfig {
         while i < args.len() {
             match args[i].as_str() {
                 "--self-test" => {
-                    if let Some(val) = args.get(i + 1) {
+                    if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with("--")) {
                         out_dir = Some(PathBuf::from(val));
                         i += 1;
                     } else {
@@ -39,7 +39,7 @@ impl SelfTestConfig {
                     }
                 }
                 "--steps" => {
-                    if let Some(val) = args.get(i + 1) {
+                    if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with("--")) {
                         steps_filter = Some(
                             val.split(',')
                                 .map(|x| x.trim().to_string())
@@ -47,12 +47,16 @@ impl SelfTestConfig {
                                 .collect(),
                         );
                         i += 1;
+                    } else {
+                        tracing::warn!("--steps flag provided without a value");
                     }
                 }
                 "--query" => {
-                    if let Some(val) = args.get(i + 1) {
+                    if let Some(val) = args.get(i + 1).filter(|v| !v.starts_with("--")) {
                         query = val.clone();
                         i += 1;
+                    } else {
+                        tracing::warn!("--query flag provided without a value");
                     }
                 }
                 _ => {}
@@ -181,11 +185,10 @@ impl SelfTestRunner {
         ];
 
         let steps = if let Some(filter) = &config.steps_filter {
-            let filtered: Vec<TestStep> = all_steps
+            all_steps
                 .into_iter()
                 .filter(|s| filter.iter().any(|f| s.name.contains(f.as_str())))
-                .collect();
-            if filtered.is_empty() { Vec::new() } else { filtered }
+                .collect()
         } else {
             all_steps
         };
@@ -230,11 +233,14 @@ impl SelfTestRunner {
             "total_captures": self.records.len(),
             "captures": self.records,
         });
-        let _ = std::fs::write(
+        if let Err(e) = std::fs::write(
             &report_path,
             serde_json::to_string_pretty(&summary).unwrap_or_default(),
-        );
-        info!("Self-test complete: wrote {}", report_path.display());
+        ) {
+            tracing::warn!("Failed to write self-test report {}: {e}", report_path.display());
+        } else {
+            info!("Self-test complete: wrote {}", report_path.display());
+        }
         self.phase = Phase::Done;
     }
 
@@ -369,6 +375,8 @@ pub fn tick(app: &mut App) -> Task<Message> {
                         .map(|c| c.id.clone());
                     if let Some(id) = card_id {
                         task = app.update(Message::OpenPlaylist(id));
+                    } else {
+                        tracing::warn!("Self-test PlaylistView: no playlist/album card found on Home");
                     }
                 }
                 StepAction::PlayFirstSong => {
@@ -408,14 +416,10 @@ pub fn tick(app: &mut App) -> Task<Message> {
                     app.now_playing_open = true;
                     app.np_tab = NowPlayingTab::Lyrics;
                     app.anim.now_playing_open_t = 1.0;
+                    app.anim.now_playing_target = 1.0;
                     app.anim.np_tab_pos = 1.0;
                     app.anim.np_tab_target = 1.0;
-                    task = app.update(Message::OpenNowPlayingTab(NowPlayingTab::Lyrics));
-                    // OpenNowPlayingTab toggles closed if already on same tab; keep open explicitly
-                    app.now_playing_open = true;
-                    app.anim.now_playing_target = 1.0;
-                    app.anim.now_playing_open_t = 1.0;
-                    task = Task::batch([task, app.maybe_auto_scroll_lyrics()]);
+                    task = app.maybe_auto_scroll_lyrics();
                 }
                 StepAction::NpLyricsMid => {
                     app.now_playing_open = true;
@@ -508,6 +512,18 @@ pub fn tick(app: &mut App) -> Task<Message> {
                 StepAction::WaitHomeReady if app.home_loading && runner.phase_started.elapsed() < Duration::from_secs(10) => true,
                 StepAction::Explore if app.explore_loading && runner.phase_started.elapsed() < Duration::from_secs(10) => true,
                 StepAction::TriggerSearch if app.search_loading && runner.phase_started.elapsed() < Duration::from_secs(10) => true,
+                StepAction::PlaylistView
+                    if matches!(app.route, Route::Playlist(_))
+                        && app.active_playlist.is_none()
+                        && runner.phase_started.elapsed() < Duration::from_secs(10) =>
+                {
+                    true
+                }
+                StepAction::NpLyricsStart
+                    if app.lyrics_loading && runner.phase_started.elapsed() < Duration::from_secs(8) =>
+                {
+                    true
+                }
                 _ => false,
             };
             if extra_wait || runner.phase_started.elapsed() < step_wait {

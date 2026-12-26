@@ -137,10 +137,22 @@ pub enum Message {
     SearchInputChanged(String),
     SearchSubmit,
     SearchSuggestionClicked(String),
-    SearchSuggestionsLoaded(Vec<String>),
-    SearchLoaded(Result<SearchResults, String>),
-    HomeLoaded(Result<HomeFeed, String>),
-    ExploreLoaded(Result<HomeFeed, String>),
+    SearchSuggestionsLoaded {
+        seq: u64,
+        suggestions: Vec<String>,
+    },
+    SearchLoaded {
+        seq: u64,
+        result: Result<SearchResults, String>,
+    },
+    HomeLoaded {
+        seq: u64,
+        result: Result<HomeFeed, String>,
+    },
+    ExploreLoaded {
+        seq: u64,
+        result: Result<HomeFeed, String>,
+    },
     ExploreCategorySelected {
         browse_id: String,
         params: Option<String>,
@@ -153,8 +165,14 @@ pub enum Message {
     OpenPlaylist(String),
     OpenArtist(String),
     OpenCard(MediaCard),
-    PlaylistLoaded(Result<PlaylistDetail, String>),
-    ArtistLoaded(Result<ArtistDetail, String>),
+    PlaylistLoaded {
+        seq: u64,
+        result: Result<PlaylistDetail, String>,
+    },
+    ArtistLoaded {
+        seq: u64,
+        result: Result<ArtistDetail, String>,
+    },
     LibraryPlaylistsLoaded(Result<Vec<PlaylistSummary>, String>),
     LikedSongsLoaded(Result<PlaylistDetail, String>),
 
@@ -205,6 +223,7 @@ pub enum Message {
         video_id: String,
         start_ms: u64,
         preload: bool,
+        seq: u64,
         result: Result<ResolvedAudioReady, String>,
     },
     VideoUrlResolved {

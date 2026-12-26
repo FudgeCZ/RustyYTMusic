@@ -84,13 +84,29 @@ pub fn import_ytm_desktop_cookies() -> Result<String> {
         );
     }
 
+    static IMPORT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = IMPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ts_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let tmp_path = std::env::temp_dir().join(format!(
-        "rytm_cookie_import_{}.sqlite",
+        "rytm_cookie_import_{}_{seq}_{ts_ns}.sqlite",
         std::process::id()
     ));
+    let tmp_wal = tmp_path.with_extension("sqlite-wal");
+    let tmp_shm = tmp_path.with_extension("sqlite-shm");
     std::fs::copy(&cookie_db, &tmp_path).with_context(|| {
         "Could not copy YTM Desktop Cookies DB (close YouTube Music Desktop App first and retry)"
     })?;
+    let src_wal = cookie_db.with_file_name("Cookies-wal");
+    let src_shm = cookie_db.with_file_name("Cookies-shm");
+    if src_wal.exists() {
+        let _ = std::fs::copy(&src_wal, &tmp_wal);
+    }
+    if src_shm.exists() {
+        let _ = std::fs::copy(&src_shm, &tmp_shm);
+    }
 
     let result = (|| -> Result<String> {
         let conn = rusqlite::Connection::open_with_flags(
@@ -129,7 +145,10 @@ pub fn import_ytm_desktop_cookies() -> Result<String> {
                 pairs.insert(row.0, row.1);
             }
         }
-        if !pairs.contains_key("SAPISID") && !pairs.contains_key("__Secure-3PAPISID") {
+        if !pairs.contains_key("SAPISID")
+            && !pairs.contains_key("__Secure-3PAPISID")
+            && !pairs.contains_key("__Secure-1PAPISID")
+        {
             anyhow::bail!(
                 "No usable unencrypted SAPISID cookie found in YTM Desktop DB (it may be Chromium-encrypted; use Google Sign-In instead)."
             );
@@ -142,6 +161,8 @@ pub fn import_ytm_desktop_cookies() -> Result<String> {
     })();
 
     let _ = std::fs::remove_file(&tmp_path);
+    let _ = std::fs::remove_file(&tmp_wal);
+    let _ = std::fs::remove_file(&tmp_shm);
     result
 }
 

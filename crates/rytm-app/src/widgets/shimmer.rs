@@ -75,12 +75,14 @@ impl<Message> canvas::Program<Message> for ShimmerBox {
             frame.fill(&stripe, Color::from_rgba(1.0, 1.0, 1.0, 0.035));
         }
 
-        // Subtle inner vinyl ring hint
-        let center = Point::new(w * 0.5, h * 0.5);
-        let ring = Path::circle(center, (w.min(h) * 0.16).max(8.0));
-        frame.fill(&ring, Color::from_rgba(1.0, 1.0, 1.0, 0.03));
-        let dot = Path::circle(center, (w.min(h) * 0.05).max(3.0));
-        frame.fill(&dot, Color::from_rgba(0.0, 0.0, 0.0, 0.25));
+        // Subtle inner vinyl ring hint (only on roughly square artwork placeholders)
+        if h >= 56.0 && (w / h.max(1.0)) <= 2.2 {
+            let center = Point::new(w * 0.5, h * 0.5);
+            let ring = Path::circle(center, (w.min(h) * 0.16).max(8.0));
+            frame.fill(&ring, Color::from_rgba(1.0, 1.0, 1.0, 0.03));
+            let dot = Path::circle(center, (w.min(h) * 0.05).max(3.0));
+            frame.fill(&dot, Color::from_rgba(0.0, 0.0, 0.0, 0.25));
+        }
 
         vec![frame.into_geometry()]
     }

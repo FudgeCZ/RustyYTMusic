@@ -7,6 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
 };
 use std::thread;
+use std::time::Duration;
 use tracing::{info, warn};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -14,6 +15,7 @@ const FFMPEG_DOWNLOAD_URL: &str =
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 
 static TOOLS_DIR: OnceLock<PathBuf> = OnceLock::new();
+static FFMPEG_CACHE: Mutex<Option<Option<String>>> = Mutex::new(None);
 
 pub fn set_tools_dir(dir: PathBuf) {
     let _ = TOOLS_DIR.set(dir);
@@ -77,11 +79,16 @@ fn find_file_recursive(dir: &Path, target_name: &str) -> Option<PathBuf> {
 }
 
 pub async fn download_ffmpeg(
-    client: reqwest::Client,
     dest_dir: PathBuf,
     progress: Arc<FfmpegDownloadState>,
 ) -> Result<PathBuf, String> {
     use tokio::io::AsyncWriteExt;
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .user_agent(concat!("RustyYTMusic/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Failed to build HTTP client: {e}"))?;
 
     tokio::fs::create_dir_all(&dest_dir)
         .await
@@ -91,7 +98,7 @@ pub async fn download_ffmpeg(
     let extract_dir = dest_dir.join("ffmpeg-extract");
     let final_exe = dest_dir.join("ffmpeg.exe");
 
-    // Keep download cleanup on all exit paths (including early errors).
+    // Keep download cleanup on all exit paths (including early errors/cancellations).
     struct TempCleanup(PathBuf, PathBuf);
     impl Drop for TempCleanup {
         fn drop(&mut self) {
@@ -101,11 +108,13 @@ pub async fn download_ffmpeg(
     }
     let _cleanup = TempCleanup(zip_path.clone(), extract_dir.clone());
 
-    let mut resp = client
-        .get(FFMPEG_DOWNLOAD_URL)
-        .send()
-        .await
-        .map_err(|e| format!("Download request failed: {e}"))?;
+    let mut resp = tokio::time::timeout(
+        Duration::from_secs(15),
+        client.get(FFMPEG_DOWNLOAD_URL).send(),
+    )
+    .await
+    .map_err(|_| "Download request timed out while connecting".to_string())?
+    .map_err(|e| format!("Download request failed: {e}"))?;
 
     if !resp.status().is_success() {
         return Err(format!("Server returned HTTP {}", resp.status()));
@@ -120,9 +129,9 @@ pub async fn download_ffmpeg(
         .map_err(|e| format!("Failed to create temp zip: {e}"))?;
 
     let mut downloaded = 0u64;
-    while let Some(chunk) = resp
-        .chunk()
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), resp.chunk())
         .await
+        .map_err(|_| "Download stalled (no data for 30 seconds)".to_string())?
         .map_err(|e| format!("Download interrupted: {e}"))?
     {
         file.write_all(&chunk)
@@ -223,9 +232,29 @@ pub struct VideoPlayer {
 }
 
 impl VideoPlayer {
+    /// Invalidates the cached `ffmpeg` lookup so newly installed binaries are picked up.
+    pub fn invalidate_ffmpeg_cache() {
+        let mut cache = FFMPEG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = None;
+    }
+
     /// Checks whether `ffmpeg` is available in RustyYTMusic's managed tools dir,
-    /// on `PATH`, or via the standard WinGet link.
+    /// on `PATH`, or via the standard WinGet link. Cached in-memory to avoid
+    /// spawning `ffmpeg -version` synchronously on the UI thread repeatedly.
     pub fn find_ffmpeg() -> Option<String> {
+        {
+            let cache = FFMPEG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.as_ref() {
+                return cached.clone();
+            }
+        }
+        let found = Self::probe_ffmpeg();
+        let mut cache = FFMPEG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = Some(found.clone());
+        found
+    }
+
+    fn probe_ffmpeg() -> Option<String> {
         if let Some(dir) = TOOLS_DIR.get() {
             let managed = dir.join("ffmpeg.exe");
             if managed.exists() {
@@ -327,28 +356,26 @@ impl VideoPlayer {
                 }
 
                 if let Some(mut stdout) = stdout_opt {
-                    // Double-buffer swap avoids cloning 1.33 MB 24x/sec (~32 MB/s).
+                    // Double-buffer swap reuses the unconsumed frame buffer in-place (0 allocations on slow UI).
                     let mut buf = vec![0u8; FRAME_BYTES];
-                    let mut spare = vec![0u8; FRAME_BYTES];
                     while !stop_bg.load(Ordering::Relaxed) {
                         if stdout.read_exact(&mut buf).is_err() {
                             break;
                         }
                         decoded_bg.store(true, Ordering::Relaxed);
                         if let Ok(mut guard) = latest_bg.lock() {
-                            if let Some(mut prev) = guard.take() {
-                                prev.rgba.resize(FRAME_BYTES, 0);
-                                spare = prev.rgba;
-                            }
-                            let ready = std::mem::replace(&mut buf, spare);
-                            spare = Vec::new();
-                            *guard = Some(VideoFrame {
-                                width: VIDEO_W,
-                                height: VIDEO_H,
-                                rgba: ready,
-                            });
-                            if buf.len() != FRAME_BYTES {
-                                buf = vec![0u8; FRAME_BYTES];
+                            if let Some(prev) = guard.as_mut() {
+                                if prev.rgba.len() != FRAME_BYTES {
+                                    prev.rgba.resize(FRAME_BYTES, 0);
+                                }
+                                std::mem::swap(&mut buf, &mut prev.rgba);
+                            } else {
+                                let ready = std::mem::replace(&mut buf, vec![0u8; FRAME_BYTES]);
+                                *guard = Some(VideoFrame {
+                                    width: VIDEO_W,
+                                    height: VIDEO_H,
+                                    rgba: ready,
+                                });
                             }
                         }
                     }
@@ -391,11 +418,11 @@ impl VideoPlayer {
 impl Drop for VideoPlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Kill ffmpeg immediately so stdout.read_exact unblocks at once (no zombie processes).
+        // Kill ffmpeg immediately so stdout.read_exact unblocks at once; leave wait()
+        // to the background thread so dropping on the UI thread can never hang.
         if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut c) = guard.take() {
+            if let Some(c) = guard.as_mut() {
                 let _ = c.kill();
-                let _ = c.wait();
             }
         }
     }

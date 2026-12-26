@@ -45,28 +45,29 @@ pub fn view(app: &App) -> Element<'_, Message> {
         row![
             column![
                 text(if is_cs { "VAŠE POSLOUCHÁNÍ" } else { "YOUR LISTENING" })
-                    .size(10.5)
+                    .size(10)
                     .font(theme::font_semibold())
                     .color(pal.m3.primary),
                 text(if is_cs { "Přehled & Statistiky" } else { "Recap & Stats" })
-                    .size(34)
+                    .size(28)
                     .font(theme::font_bold())
                     .color(TEXT_PRIMARY),
                 text(if is_cs {
-                    "Vypočítáno lokálně z vaší historie přehrávání — 100% soukromé."
+                    "Vypočítáno lokálně z vaší historie — 100% soukromé."
                 } else {
                     "Computed locally from your play history — 100% private."
                 })
-                .size(12.5)
+                .size(12)
                 .color(Color::from_rgba(1.0, 1.0, 1.0, 0.68)),
             ]
-            .spacing(5),
-            space::horizontal(),
+            .spacing(4)
+            .width(Length::Fill),
             range_row,
         ]
+        .spacing(12)
         .align_y(Alignment::Center),
     )
-    .padding([24, 26])
+    .padding([20, 22])
     .width(Length::Fill)
     .style(move |_| container::Style {
         background: Some(hero_bg),
@@ -252,21 +253,26 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 thumb,
                 column![
                     row![
-                        text(theme::truncate_ellipsis(&a.name, 26))
-                            .size(13)
-                            .font(theme::font_semibold())
-                            .wrapping(text::Wrapping::None)
-                            .color(TEXT_PRIMARY),
-                        space::horizontal(),
+                        container(
+                            text(theme::truncate_ellipsis(&a.name, 26))
+                                .size(13)
+                                .font(theme::font_semibold())
+                                .wrapping(text::Wrapping::None)
+                                .color(TEXT_PRIMARY),
+                        )
+                        .width(Length::Fill)
+                        .clip(true),
                         text(format!("{}×", a.play_count))
                             .size(11.5)
                             .font(theme::font_semibold())
                             .color(TEXT_SECONDARY),
                     ]
+                    .spacing(6)
                     .align_y(Alignment::Center),
                     bar,
                 ]
                 .spacing(5)
+                .clip(true)
                 .width(Length::Fill),
             ]
             .spacing(10)
@@ -336,17 +342,21 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         thumb,
                         column![
                             row![
-                                text(theme::truncate_ellipsis(&t.title, 28))
-                                    .size(13)
-                                    .font(theme::font_semibold())
-                                    .wrapping(text::Wrapping::None)
-                                    .color(TEXT_PRIMARY),
-                                space::horizontal(),
+                                container(
+                                    text(theme::truncate_ellipsis(&t.title, 28))
+                                        .size(13)
+                                        .font(theme::font_semibold())
+                                        .wrapping(text::Wrapping::None)
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .width(Length::Fill)
+                                .clip(true),
                                 text(format!("{}×", ts.play_count))
                                     .size(11.5)
                                     .font(theme::font_semibold())
                                     .color(TEXT_SECONDARY),
                             ]
+                            .spacing(6)
                             .align_y(Alignment::Center),
                             row![
                                 text(theme::truncate_ellipsis(&t.artist_display(), 26))
@@ -357,6 +367,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                             bar,
                         ]
                         .spacing(3)
+                        .clip(true)
                         .width(Length::Fill),
                     ]
                     .spacing(10)

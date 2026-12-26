@@ -106,6 +106,7 @@ pub fn view<'a>(
     if app.settings.show_home_quick_grid {
         let quick_tiles = build_quick_jump_tiles(app, feed, is_cs);
         if !quick_tiles.is_empty() {
+            let has_row2 = quick_tiles.len() >= 4;
             let mut row1 = row![].spacing(10).width(Length::Fill);
             let mut row2 = row![].spacing(10).width(Length::Fill);
             for (i, tile) in quick_tiles.into_iter().take(6).enumerate() {
@@ -116,10 +117,7 @@ pub fn view<'a>(
                 }
             }
             let mut grid = column![row1].spacing(10).width(Length::Fill);
-            if app.play_history.len()
-                + feed.sections.iter().map(|sec| sec.cards.len()).sum::<usize>()
-                >= 4
-            {
+            if has_row2 {
                 grid = grid.push(row2);
             }
             header_col = header_col.push(grid);
@@ -166,6 +164,43 @@ pub fn view<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([20, 4]),
+        );
+    } else if !loading && feed.sections.is_empty() {
+        sections_col = sections_col.push(
+            container(
+                column![
+                    icons::radio(26.0, TEXT_MUTED),
+                    text(if is_cs {
+                        "Nepodařilo se načíst obsah"
+                    } else {
+                        "Couldn't load your feed"
+                    })
+                    .size(15.5)
+                    .font(theme::font_semibold())
+                    .color(TEXT_PRIMARY),
+                    text(if is_cs {
+                        "Zkontrolujte připojení k internetu a zkuste to znovu."
+                    } else {
+                        "Check your internet connection and try again."
+                    })
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+                    button(
+                        text(if is_cs { "Zkusit znovu" } else { "Retry" })
+                            .size(12.5)
+                            .font(theme::font_semibold()),
+                    )
+                    .on_press(Message::MoodChipSelected(app.selected_mood_params.clone()))
+                    .style(theme::pill_button_style(true, pal.m3.primary))
+                    .padding([7, 18]),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([36, 20])
+            .align_x(Alignment::Center)
+            .style(theme::card_style_default),
         );
     }
 

@@ -1,11 +1,30 @@
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient, activity};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tracing::debug;
 
 // Public YouTube Music / RustyYTMusic Discord Application ID
 const DEFAULT_DISCORD_APP_ID: &str = "1315826842102685767";
+const CONNECT_COOLDOWN: Duration = Duration::from_secs(30);
+
+fn clamp_discord_field(s: &str, fallback: &str) -> String {
+    let trimmed = s.trim();
+    let src = if trimmed.chars().count() < 2 {
+        fallback
+    } else {
+        trimmed
+    };
+    let mut out = String::new();
+    for ch in src.chars().take(128) {
+        out.push(ch);
+    }
+    if out.chars().count() < 2 {
+        "  ".to_string()
+    } else {
+        out
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum PresenceUpdate {
@@ -39,6 +58,7 @@ impl DiscordPresence {
             .spawn(move || {
                 let mut enabled = initially_enabled;
                 let mut client: Option<DiscordIpcClient> = None;
+                let mut last_connect_attempt: Option<Instant> = None;
 
                 while let Ok(msg) = rx.recv() {
                     if let PresenceUpdate::SetEnabled(flag) = msg {
@@ -49,6 +69,7 @@ impl DiscordPresence {
                                 let _ = c.close();
                             }
                         }
+                        last_connect_attempt = None;
                         continue;
                     }
 
@@ -63,11 +84,19 @@ impl DiscordPresence {
                         continue;
                     }
 
-                    // Lazy connect to Discord IPC
+                    // Lazy connect to Discord IPC with 30s cooldown when Discord is closed
                     if client.is_none() {
+                        if last_connect_attempt
+                            .map(|t| t.elapsed() < CONNECT_COOLDOWN)
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        last_connect_attempt = Some(Instant::now());
                         let mut c = DiscordIpcClient::new(DEFAULT_DISCORD_APP_ID);
                         if c.connect().is_ok() {
                             client = Some(c);
+                            last_connect_attempt = None;
                         } else {
                             debug!("Discord IPC unavailable (Discord not running)");
                             continue;
@@ -94,11 +123,13 @@ impl DiscordPresence {
                                 } else {
                                     None
                                 };
-                                let state_txt = if album.is_empty() {
+                                let details = clamp_discord_field(title, "Playing Music");
+                                let raw_state = if album.is_empty() {
                                     format!("by {artist}")
                                 } else {
                                     format!("{artist} • {album}")
                                 };
+                                let state_txt = clamp_discord_field(&raw_state, "YouTube Music");
                                 let mut ts = activity::Timestamps::new().start(start);
                                 if let Some(e) = end {
                                     ts = ts.end(e);
@@ -110,7 +141,7 @@ impl DiscordPresence {
                                 }
                                 let act = activity::Activity::new()
                                     .activity_type(activity::ActivityType::Listening)
-                                    .details(title.as_str())
+                                    .details(details.as_str())
                                     .state(state_txt.as_str())
                                     .timestamps(ts)
                                     .assets(assets);
@@ -121,7 +152,9 @@ impl DiscordPresence {
                                 artist,
                                 thumbnail_url,
                             } => {
-                                let state_txt = format!("Paused • {artist}");
+                                let details = clamp_discord_field(title, "Paused");
+                                let state_txt =
+                                    clamp_discord_field(&format!("Paused • {artist}"), "Paused");
                                 let mut assets = activity::Assets::new()
                                     .large_text("Rusty YouTube Music");
                                 if let Some(url) = thumbnail_url {
@@ -129,7 +162,7 @@ impl DiscordPresence {
                                 }
                                 let act = activity::Activity::new()
                                     .activity_type(activity::ActivityType::Listening)
-                                    .details(title.as_str())
+                                    .details(details.as_str())
                                     .state(state_txt.as_str())
                                     .assets(assets);
                                 c.set_activity(act)
@@ -137,7 +170,7 @@ impl DiscordPresence {
                             _ => Ok(()),
                         };
                         if res.is_err() {
-                            client = None; // retry lazily next track
+                            client = None; // retry after cooldown
                         }
                     }
                 }

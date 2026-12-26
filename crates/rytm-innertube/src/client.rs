@@ -207,8 +207,13 @@ impl InnertubeClient {
 
         if include_auth {
             if let Some(cookie_str) = self.current_cookie() {
-                if let Ok(val) = HeaderValue::from_str(&cookie_str) {
-                    headers.insert(COOKIE, val);
+                match HeaderValue::from_str(&cookie_str) {
+                    Ok(val) => {
+                        headers.insert(COOKIE, val);
+                    }
+                    Err(e) => {
+                        tracing::warn!("Ignoring invalid Cookie header value: {e}");
+                    }
                 }
                 if let Some(auth_val) = sapisid_hash_header(&cookie_str) {
                     if let Ok(hv) = HeaderValue::from_str(&auth_val) {

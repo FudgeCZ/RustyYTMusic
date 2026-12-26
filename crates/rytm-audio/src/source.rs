@@ -1,18 +1,51 @@
 use anyhow::{Context, Result};
 use reqwest::blocking::Client;
-use reqwest::header::RANGE;
+use reqwest::header::{RANGE, USER_AGENT};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{
-    Arc, Condvar, Mutex,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, Condvar, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::thread;
 use symphonia::core::io::MediaSource;
 
 const CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB range chunks (fewer round-trips, faster full-song prefetch)
 const WORKER_COUNT: usize = 3; // 3 concurrent workers cache the full song to SSD in ~1–2s!
+const DEFAULT_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn shared_http_client() -> Result<&'static Client> {
+    static CLIENT: OnceLock<Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(25))
+        .build()?;
+    let _ = CLIENT.set(built);
+    Ok(CLIENT.get().expect("client initialized"))
+}
+
+fn unique_stage_path(final_path: &std::path::Path) -> PathBuf {
+    let seq = STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    final_path.with_extension(format!("m4a.{}.{seq}.stage", std::process::id()))
+}
+
+fn atomic_copy_to_cache(src: &std::path::Path, final_path: &std::path::Path) -> bool {
+    let stage_path = unique_stage_path(final_path);
+    if std::fs::copy(src, &stage_path).is_ok() {
+        let renamed = std::fs::rename(&stage_path, final_path).is_ok();
+        let _ = std::fs::remove_file(&stage_path);
+        renamed || final_path.exists()
+    } else {
+        let _ = std::fs::remove_file(&stage_path);
+        false
+    }
+}
 
 #[derive(Clone)]
 enum ChunkState {
@@ -56,7 +89,7 @@ fn update_contiguous_buffer_ratio(
 /// The entire track is prefetched onto local SSD right after playback starts so normal listening
 /// finishes reading from disk long before YouTube can throttle or drop a mid-song connection.
 pub struct StreamingHttpSource {
-    file: File,
+    file: Option<File>,
     pos: u64,
     total_len: u64,
     shared: Arc<(Mutex<SharedDownload>, Condvar)>,
@@ -67,6 +100,7 @@ pub struct StreamingHttpSource {
 }
 
 impl StreamingHttpSource {
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         url: String,
         known_len: Option<u64>,
@@ -74,25 +108,31 @@ impl StreamingHttpSource {
         temp_path: PathBuf,
         final_cache_path: Option<PathBuf>,
         buffer_ratio: Arc<AtomicU32>,
+        cancel_flag: Option<Arc<AtomicBool>>,
         on_cached: Option<Box<dyn FnOnce(PathBuf, u64) + Send>>,
     ) -> Result<Self> {
-        let ua = user_agent
-            .unwrap_or_else(|| "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string());
-        let client = Client::builder()
-            .user_agent(ua)
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(25))
-            .build()?;
+        let cancelled = cancel_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        if cancelled.load(Ordering::Relaxed) {
+            anyhow::bail!("Stream open cancelled");
+        }
+
+        let ua = user_agent.unwrap_or_else(|| DEFAULT_UA.to_string());
+        let client = shared_http_client()?.clone();
 
         // Probe first chunk (or HEAD) to learn exact content length and start playback immediately
         let first_end = CHUNK_SIZE - 1;
         let resp = client
             .get(&url)
+            .header(USER_AGENT, &ua)
             .header(RANGE, format!("bytes=0-{first_end}"))
             .send()
             .context("Initial range fetch failed")?
             .error_for_status()
             .context("Audio stream HTTP error")?;
+
+        if cancelled.load(Ordering::Relaxed) {
+            anyhow::bail!("Stream open cancelled");
+        }
 
         let content_range_total = resp
             .headers()
@@ -109,10 +149,18 @@ impl StreamingHttpSource {
 
         let first_bytes = resp.bytes().context("Failed reading first audio chunk")?;
 
+        if cancelled.load(Ordering::Relaxed) {
+            anyhow::bail!("Stream open cancelled");
+        }
+
         let total_len = content_range_total
             .or(known_len)
             .or(header_len)
             .unwrap_or(first_bytes.len() as u64);
+
+        if total_len == 0 {
+            anyhow::bail!("Audio stream returned empty (0-byte) content");
+        }
 
         if let Some(parent) = temp_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -154,13 +202,12 @@ impl StreamingHttpSource {
             Condvar::new(),
         ));
         let priority_chunk = Arc::new(Mutex::new(None));
-        let cancelled = Arc::new(AtomicBool::new(false));
 
         let reader = File::open(&temp_path)?;
 
         if already_complete {
             if let Some(final_path) = &final_cache_path {
-                if std::fs::copy(&temp_path, final_path).is_ok() {
+                if total_len > 0 && atomic_copy_to_cache(&temp_path, final_path) {
                     if let Some(cb) = on_cached {
                         cb(final_path.clone(), total_len);
                     }
@@ -170,7 +217,7 @@ impl StreamingHttpSource {
             let pending_count = shared
                 .0
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .chunks
                 .iter()
                 .filter(|c| matches!(c, ChunkState::Pending))
@@ -179,7 +226,7 @@ impl StreamingHttpSource {
             let on_cached_slot: Arc<Mutex<Option<Box<dyn FnOnce(PathBuf, u64) + Send>>>> =
                 Arc::new(Mutex::new(on_cached));
 
-            shared.0.lock().unwrap().active_workers = workers;
+            shared.0.lock().unwrap_or_else(|e| e.into_inner()).active_workers = workers;
 
             for worker_idx in 0..workers {
                 let bg_shared = shared.clone();
@@ -188,6 +235,7 @@ impl StreamingHttpSource {
                 let bg_temp = temp_path.clone();
                 let bg_final = final_cache_path.clone();
                 let bg_url = url.clone();
+                let bg_ua = ua.clone();
                 let bg_client = client.clone();
                 let bg_ratio = buffer_ratio.clone();
                 let bg_cb = on_cached_slot.clone();
@@ -198,6 +246,7 @@ impl StreamingHttpSource {
                         run_prefetch_worker(
                             bg_client,
                             bg_url,
+                            bg_ua,
                             total_len,
                             bg_temp,
                             bg_final,
@@ -209,7 +258,7 @@ impl StreamingHttpSource {
                         );
                     });
                 if spawn_res.is_err() {
-                    let mut st = shared.0.lock().unwrap();
+                    let mut st = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                     st.active_workers = st.active_workers.saturating_sub(1);
                     shared.1.notify_all();
                 }
@@ -217,7 +266,7 @@ impl StreamingHttpSource {
         }
 
         Ok(Self {
-            file: reader,
+            file: Some(reader),
             pos: 0,
             total_len,
             shared,
@@ -261,6 +310,7 @@ impl StreamingHttpSource {
 fn run_prefetch_worker(
     client: Client,
     url: String,
+    user_agent: String,
     total_len: u64,
     temp_path: PathBuf,
     final_cache_path: Option<PathBuf>,
@@ -318,7 +368,7 @@ fn run_prefetch_worker(
             continue;
         }
 
-        match fetch_chunk_with_retries(&client, &url, &mut out, start, end, &cancelled) {
+        match fetch_chunk_with_retries(&client, &url, &user_agent, &mut out, start, end, &cancelled) {
             Ok(()) => {
                 let mut st = shared.0.lock().unwrap();
                 st.chunks[idx] = ChunkState::Done;
@@ -354,20 +404,13 @@ fn run_prefetch_worker(
         (finalize, last)
     };
 
-    if should_finalize {
+    if should_finalize && total_len > 0 {
         if let Some(final_path) = &final_cache_path {
             if !final_path.exists() {
-                let stage_path = final_path.with_extension(format!("m4a.{}.stage", std::process::id()));
-                if std::fs::copy(&temp_path, &stage_path).is_ok() {
-                    let _ = std::fs::rename(&stage_path, final_path);
-                    let _ = std::fs::remove_file(&stage_path);
-                    if final_path.exists() {
-                        if let Some(cb) = on_cached.lock().unwrap().take() {
-                            cb(final_path.clone(), total_len);
-                        }
+                if atomic_copy_to_cache(&temp_path, final_path) {
+                    if let Some(cb) = on_cached.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        cb(final_path.clone(), total_len);
                     }
-                } else {
-                    let _ = std::fs::remove_file(&stage_path);
                 }
             }
         }
@@ -384,6 +427,7 @@ fn run_prefetch_worker(
 fn fetch_chunk_with_retries(
     client: &Client,
     url: &str,
+    user_agent: &str,
     out: &mut File,
     start: u64,
     end: u64,
@@ -396,6 +440,7 @@ fn fetch_chunk_with_retries(
     while attempt < 5 && !cancelled.load(Ordering::Relaxed) {
         let res = client
             .get(url)
+            .header(USER_AGENT, user_agent)
             .header(RANGE, format!("bytes={cursor}-{end}"))
             .send()
             .and_then(|r| r.error_for_status())
@@ -440,10 +485,19 @@ fn fetch_chunk_with_retries(
                 thread::sleep(std::time::Duration::from_millis(backoff_ms));
             }
             Err(e) => {
-                // Fail fast on permanent HTTP auth/gone errors (403/410) so reconnect swaps immediately to yt-dlp
+                // Fail fast on permanent HTTP auth/missing/range errors so reconnect swaps immediately
                 let is_fatal_http = e
                     .status()
-                    .map(|s| s == reqwest::StatusCode::FORBIDDEN || s == reqwest::StatusCode::GONE)
+                    .map(|s| {
+                        matches!(
+                            s,
+                            reqwest::StatusCode::UNAUTHORIZED
+                                | reqwest::StatusCode::FORBIDDEN
+                                | reqwest::StatusCode::NOT_FOUND
+                                | reqwest::StatusCode::GONE
+                                | reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+                        )
+                    })
                     .unwrap_or(false);
                 last_err = format!("Range {cursor}-{end} failed: {e}");
                 if is_fatal_http {
@@ -471,6 +525,8 @@ impl Drop for StreamingHttpSource {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
         self.shared.1.notify_all();
+        // Explicitly close the file handle BEFORE remove_file so Windows doesn't fail with ERROR_SHARING_VIOLATION.
+        drop(self.file.take());
         if self.final_cache_path.as_ref() != Some(&self.temp_path) {
             let _ = std::fs::remove_file(&self.temp_path);
         }
@@ -485,10 +541,13 @@ impl Read for StreamingHttpSource {
         let chunk_idx = (self.pos / CHUNK_SIZE) as usize;
         self.wait_for_chunk(chunk_idx)?;
 
+        let file = self.file.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "Stream source closed")
+        })?;
         let chunk_end = ((chunk_idx as u64 + 1) * CHUNK_SIZE).min(self.total_len);
         let max_to_read = ((chunk_end - self.pos) as usize).min(buf.len());
-        self.file.seek(SeekFrom::Start(self.pos))?;
-        let n = self.file.read(&mut buf[..max_to_read])?;
+        file.seek(SeekFrom::Start(self.pos))?;
+        let n = file.read(&mut buf[..max_to_read])?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -654,6 +713,7 @@ mod tests {
             temp_path.clone(),
             Some(final_path.clone()),
             ratio.clone(),
+            None,
             Some(Box::new(move |p, sz| {
                 assert_eq!(sz as usize, total);
                 assert!(p.exists());

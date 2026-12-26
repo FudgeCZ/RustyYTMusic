@@ -84,6 +84,7 @@ pub enum AudioCommand {
     Play {
         spec: AudioSourceSpec,
         start_ms: u64,
+        play_seq: u64,
     },
     PreloadNext {
         spec: AudioSourceSpec,
@@ -98,17 +99,23 @@ pub enum AudioCommand {
     SetSpeed(f32),
     SetCrossfade(u8),
     SetNormalize(bool),
+    SetTargetLufs(f32),
+    SetFadeOnPause(bool),
     Stop,
 }
 
 #[derive(Debug, Clone)]
 pub enum AudioEvent {
-    StateChanged(PlaybackState),
+    StateChanged {
+        state: PlaybackState,
+        play_seq: u64,
+    },
     Position {
         video_id: String,
         position_ms: u64,
         duration_ms: u64,
         buffer_ratio: f32,
+        play_seq: u64,
     },
     /// Fired when active track smoothly transitioned into the preloaded next deck
     TransitionedToPreloaded {
@@ -117,12 +124,14 @@ pub enum AudioEvent {
     /// Fired when active track finished with no preloaded deck ready
     TrackEnded {
         video_id: String,
+        play_seq: u64,
     },
     /// Fired when the active stream dropped or failed mid-track (so the app can reconnect & resume at `position_ms` instead of skipping)
     StreamFailed {
         video_id: String,
         position_ms: u64,
         error: String,
+        play_seq: u64,
     },
     /// Fired when an HTTP stream finished writing through to disk cache
     StreamCached {
@@ -154,7 +163,11 @@ struct Deck {
 }
 
 impl Deck {
-    fn open(spec: AudioSourceSpec, event_tx: mpsc::UnboundedSender<AudioEvent>) -> Result<Self> {
+    fn open(
+        spec: AudioSourceSpec,
+        event_tx: mpsc::UnboundedSender<AudioEvent>,
+        cancel_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<Self> {
         let video_id = spec.video_id().to_string();
         let loudness_db = spec.loudness_db();
         let duration_hint_ms = spec.duration_hint_ms();
@@ -204,6 +217,7 @@ impl Deck {
                     temp_path,
                     final_cache_path,
                     buffer_ratio.clone(),
+                    cancel_flag,
                     Some(Box::new(move |path, size_bytes| {
                         let _ = tx_clone.send(AudioEvent::StreamCached {
                             video_id: vid,
@@ -273,11 +287,11 @@ impl Deck {
         })
     }
 
-    fn seek(&mut self, target_ms: u64) {
+    fn seek(&mut self, target_ms: u64) -> bool {
         let secs = (target_ms / 1000) as i64;
         let nanos = ((target_ms % 1000) * 1_000_000) as u32;
         let Some(time) = Time::try_new(secs, nanos) else {
-            return;
+            return false;
         };
         let res = self.format.seek(
             SeekMode::Coarse,
@@ -293,6 +307,10 @@ impl Deck {
             self.stream_error = None;
             self.decoded_frames = (target_ms * self.sample_rate as u64) / 1000;
             self.resample_phase = 0.0;
+            true
+        } else {
+            warn!("Seek failed for {} to {target_ms}ms: {:?}", self.video_id, res.err());
+            false
         }
     }
 
@@ -479,45 +497,67 @@ fn run_audio_thread(
 
     let out_sr = default_cfg.sample_rate();
     let out_channels = default_cfg.channels() as usize;
+    let sample_format = default_cfg.sample_format();
     let stream_cfg: cpal::StreamConfig = default_cfg.into();
 
     // Shared PCM output ring buffer (interleaved stereo f32 at out_sr)
     let ring: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::with_capacity(out_sr as usize)));
-    let ring_cb = ring.clone();
     let playing_flag = Arc::new(AtomicBool::new(false));
-    let playing_cb = playing_flag.clone();
 
-    let output_stream = match device.build_output_stream(
-        stream_cfg,
-        move |data: &mut [f32], _| {
-            if !playing_cb.load(Ordering::Relaxed) {
-                data.fill(0.0);
-                return;
-            }
-            if let Ok(mut q) = ring_cb.try_lock() {
-                let frames = data.len() / out_channels.max(1);
-                for f in 0..frames {
-                    let l = q.pop_front().unwrap_or(0.0);
-                    let r = q.pop_front().unwrap_or(0.0);
-                    if out_channels == 1 {
-                        data[f] = (l + r) * 0.5;
-                    } else {
-                        data[f * out_channels] = l;
-                        data[f * out_channels + 1] = r;
-                        for extra in 2..out_channels {
-                            data[f * out_channels + extra] = 0.0;
-                        }
-                    }
-                }
-            } else {
-                data.fill(0.0);
-            }
-        },
-        move |err| {
-            warn!("CPAL audio output error: {err}");
-        },
-        None,
-    ) {
+    let err_fn = move |err| {
+        warn!("CPAL audio output error: {err}");
+    };
+
+    let build_res = match sample_format {
+        cpal::SampleFormat::F32 => {
+            let ring_cb = ring.clone();
+            let playing_cb = playing_flag.clone();
+            device.build_output_stream(
+                stream_cfg,
+                move |data: &mut [f32], _| {
+                    write_output_samples(data, out_channels, &ring_cb, &playing_cb, |s| s);
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let ring_cb = ring.clone();
+            let playing_cb = playing_flag.clone();
+            device.build_output_stream(
+                stream_cfg,
+                move |data: &mut [i16], _| {
+                    write_output_samples(data, out_channels, &ring_cb, &playing_cb, |s| {
+                        (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+                    });
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let ring_cb = ring.clone();
+            let playing_cb = playing_flag.clone();
+            device.build_output_stream(
+                stream_cfg,
+                move |data: &mut [u16], _| {
+                    write_output_samples(data, out_channels, &ring_cb, &playing_cb, |s| {
+                        (((s.clamp(-1.0, 1.0) + 1.0) * 0.5) * u16::MAX as f32) as u16
+                    });
+                },
+                err_fn,
+                None,
+            )
+        }
+        other => {
+            let _ = event_tx.send(AudioEvent::Error(format!(
+                "Unsupported audio sample format: {other:?}"
+            )));
+            return;
+        }
+    };
+
+    let output_stream = match build_res {
         Ok(s) => s,
         Err(e) => {
             let _ = event_tx.send(AudioEvent::Error(format!("Failed to open audio output: {e}")));
@@ -526,21 +566,32 @@ fn run_audio_thread(
     };
 
     let _ = output_stream.play();
-    info!("CPAL WASAPI output initialized at {out_sr} Hz ({out_channels} ch)");
+    info!("CPAL WASAPI output initialized at {out_sr} Hz ({out_channels} ch, {sample_format:?})");
 
     let mut dsp = DspProcessor::new(out_sr);
     let mut analyzer = SpectrumAnalyzer::new(out_sr);
     let mut active_deck: Option<Deck> = None;
     let mut next_deck: Option<Deck> = None;
     let mut state = PlaybackState::Stopped;
+    let mut active_play_seq: u64 = 0;
+    let mut open_gen: u64 = 0;
+    let mut pause_while_loading = false;
+    let mut play_cancel = Arc::new(AtomicBool::new(false));
+    let mut preload_cancel = Arc::new(AtomicBool::new(false));
     let mut speed: f32 = 1.0;
     let mut crossfade_secs: u8 = 0;
+    let mut fade_on_pause = false;
+    let mut resume_fade_gain: f32 = 1.0;
+    let fade_frames = ((out_sr as usize) * 40 / 1000).max(1);
+    let resume_fade_step: f32 = 1.0 / fade_frames as f32;
     let mut last_tick = Instant::now();
 
     let max_ring_samples = (out_sr as usize) / 4 * 2; // ~250ms low-latency buffer
     let mut preload_gen: u64 = 0;
     let mut produced: Vec<f32> = Vec::new();
     let (preloaded_tx, preloaded_rx) = std::sync::mpsc::sync_channel::<(u64, Deck)>(2);
+    let (play_opened_tx, play_opened_rx) =
+        std::sync::mpsc::sync_channel::<(u64, u64, Result<Deck>)>(2);
 
     while !shutdown.load(Ordering::Relaxed) {
         while let Ok((req_gen, d)) = preloaded_rx.try_recv() {
@@ -548,45 +599,97 @@ fn run_audio_thread(
                 next_deck = Some(d);
             }
         }
+        while let Ok((req_gen, seq, res)) = play_opened_rx.try_recv() {
+            if req_gen != open_gen {
+                continue;
+            }
+            match res {
+                Ok(deck) => {
+                    dsp.set_track_loudness(deck.loudness_db);
+                    let vid = deck.video_id.clone();
+                    let dur = deck.duration_ms;
+                    let pos = deck.position_ms();
+                    let buf = deck.buffer_ratio();
+                    active_deck = Some(deck);
+                    if pause_while_loading {
+                        pause_while_loading = false;
+                        state = PlaybackState::Paused;
+                        playing_flag.store(false, Ordering::Relaxed);
+                    } else {
+                        state = PlaybackState::Playing;
+                        resume_fade_gain = 1.0;
+                        playing_flag.store(true, Ordering::Relaxed);
+                    }
+                    let _ = event_tx.send(AudioEvent::StateChanged {
+                        state,
+                        play_seq: seq,
+                    });
+                    let _ = event_tx.send(AudioEvent::Position {
+                        video_id: vid,
+                        position_ms: pos,
+                        duration_ms: dur,
+                        buffer_ratio: buf,
+                        play_seq: seq,
+                    });
+                }
+                Err(e) => {
+                    if !play_cancel.load(Ordering::Relaxed) {
+                        error!("Audio open failed: {e}");
+                        active_deck = None;
+                        state = PlaybackState::Stopped;
+                        pause_while_loading = false;
+                        let _ = event_tx.send(AudioEvent::StateChanged {
+                            state,
+                            play_seq: seq,
+                        });
+                        let _ = event_tx.send(AudioEvent::Error(format!("Playback failed: {e}")));
+                    }
+                }
+            }
+        }
         // Drain pending commands non-blocking
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                AudioCommand::Play { spec, start_ms } => {
+                AudioCommand::Play {
+                    spec,
+                    start_ms,
+                    play_seq,
+                } => {
+                    play_cancel.store(true, Ordering::Relaxed);
+                    preload_cancel.store(true, Ordering::Relaxed);
+                    active_play_seq = play_seq;
+                    open_gen = open_gen.wrapping_add(1);
+                    preload_gen = preload_gen.wrapping_add(1);
+                    pause_while_loading = false;
+                    active_deck = None;
+                    next_deck = None;
                     state = PlaybackState::Loading;
                     playing_flag.store(false, Ordering::Relaxed);
-                    ring.lock().unwrap().clear();
-                    let _ = event_tx.send(AudioEvent::StateChanged(state));
-                    next_deck = None;
-                    preload_gen = preload_gen.wrapping_add(1);
-                    match Deck::open(spec, event_tx.clone()) {
-                        Ok(mut deck) => {
-                            if start_ms > 0 {
-                                deck.seek(start_ms);
-                            }
-                            dsp.track_loudness_db = deck.loudness_db;
-                            let vid = deck.video_id.clone();
-                            let dur = deck.duration_ms;
-                            let pos = deck.position_ms();
-                            let buf = deck.buffer_ratio();
-                            active_deck = Some(deck);
-                            state = PlaybackState::Playing;
-                            playing_flag.store(true, Ordering::Relaxed);
-                            let _ = event_tx.send(AudioEvent::StateChanged(state));
-                            let _ = event_tx.send(AudioEvent::Position {
-                                video_id: vid,
-                                position_ms: pos,
-                                duration_ms: dur,
-                                buffer_ratio: buf,
+                    resume_fade_gain = 1.0;
+                    ring.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    let _ = event_tx.send(AudioEvent::StateChanged {
+                        state,
+                        play_seq: active_play_seq,
+                    });
+
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    play_cancel = cancel.clone();
+                    let req_gen = open_gen;
+                    let ev_tx = event_tx.clone();
+                    let out_tx = play_opened_tx.clone();
+                    let _ = thread::Builder::new()
+                        .name("rytm-audio-open".into())
+                        .spawn(move || {
+                            let res = Deck::open(spec, ev_tx, Some(cancel.clone())).map(|mut deck| {
+                                if start_ms > 0 && !cancel.load(Ordering::Relaxed) {
+                                    let _ = deck.seek(start_ms);
+                                }
+                                deck
                             });
-                        }
-                        Err(e) => {
-                            error!("Audio open failed: {e}");
-                            active_deck = None;
-                            state = PlaybackState::Stopped;
-                            let _ = event_tx.send(AudioEvent::StateChanged(state));
-                            let _ = event_tx.send(AudioEvent::Error(format!("Playback failed: {e}")));
-                        }
-                    }
+                            if !cancel.load(Ordering::Relaxed) {
+                                let _ = out_tx.send((req_gen, play_seq, res));
+                            }
+                        });
                 }
                 AudioCommand::PreloadNext { spec } => {
                     // Open on a background thread so blocking HTTP/Symphonia I/O never stalls the ~250ms ring buffer.
@@ -595,50 +698,92 @@ fn run_audio_thread(
                         .map(|d| d.video_id.as_str())
                         != Some(spec.video_id())
                     {
+                        preload_cancel.store(true, Ordering::Relaxed);
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        preload_cancel = cancel.clone();
                         preload_gen = preload_gen.wrapping_add(1);
                         let req_gen = preload_gen;
                         let ev_tx = event_tx.clone();
                         let out_tx = preloaded_tx.clone();
-                        std::thread::Builder::new()
+                        thread::Builder::new()
                             .name("rytm-audio-preload".into())
-                            .spawn(move || match Deck::open(spec, ev_tx) {
+                            .spawn(move || match Deck::open(spec, ev_tx, Some(cancel.clone())) {
                                 Ok(mut d) => {
-                                    d.fill_until(4096);
-                                    let _ = out_tx.send((req_gen, d));
+                                    if !cancel.load(Ordering::Relaxed) {
+                                        d.fill_until(4096);
+                                        if !cancel.load(Ordering::Relaxed) {
+                                            let _ = out_tx.send((req_gen, d));
+                                        }
+                                    }
                                 }
-                                Err(e) => warn!("Preload next deck failed: {e}"),
+                                Err(e) => {
+                                    if !cancel.load(Ordering::Relaxed) {
+                                        warn!("Preload next deck failed: {e}");
+                                    }
+                                }
                             })
                             .ok();
                     }
                 }
                 AudioCommand::ClearPreload => {
+                    preload_cancel.store(true, Ordering::Relaxed);
                     preload_gen = preload_gen.wrapping_add(1);
                     next_deck = None;
                 }
                 AudioCommand::Pause => {
-                    if state == PlaybackState::Playing {
+                    if state == PlaybackState::Loading {
+                        pause_while_loading = true;
+                    } else if state == PlaybackState::Playing {
                         state = PlaybackState::Paused;
-                        playing_flag.store(false, Ordering::Relaxed);
-                        let _ = event_tx.send(AudioEvent::StateChanged(state));
+                        if fade_on_pause {
+                            let mut q = ring.lock().unwrap_or_else(|e| e.into_inner());
+                            let avail_frames = q.len() / 2;
+                            let n = fade_frames.min(avail_frames);
+                            for f in 0..n {
+                                let g = 1.0 - (f as f32 / n.max(1) as f32);
+                                q[f * 2] *= g;
+                                q[f * 2 + 1] *= g;
+                            }
+                            q.truncate(n * 2);
+                        } else {
+                            playing_flag.store(false, Ordering::Relaxed);
+                        }
+                        let _ = event_tx.send(AudioEvent::StateChanged {
+                            state,
+                            play_seq: active_play_seq,
+                        });
                     }
                 }
                 AudioCommand::Resume => {
-                    if state == PlaybackState::Paused && active_deck.is_some() {
+                    if state == PlaybackState::Loading {
+                        pause_while_loading = false;
+                    } else if state == PlaybackState::Paused && active_deck.is_some() {
                         state = PlaybackState::Playing;
+                        if fade_on_pause {
+                            ring.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                            resume_fade_gain = 0.0;
+                        } else {
+                            resume_fade_gain = 1.0;
+                        }
                         playing_flag.store(true, Ordering::Relaxed);
-                        let _ = event_tx.send(AudioEvent::StateChanged(state));
+                        let _ = event_tx.send(AudioEvent::StateChanged {
+                            state,
+                            play_seq: active_play_seq,
+                        });
                     }
                 }
                 AudioCommand::Seek(ms) => {
                     if let Some(deck) = active_deck.as_mut() {
-                        ring.lock().unwrap().clear();
-                        deck.seek(ms);
-                        let _ = event_tx.send(AudioEvent::Position {
-                            video_id: deck.video_id.clone(),
-                            position_ms: ms,
-                            duration_ms: deck.duration_ms,
-                            buffer_ratio: deck.buffer_ratio(),
-                        });
+                        if deck.seek(ms) {
+                            ring.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                            let _ = event_tx.send(AudioEvent::Position {
+                                video_id: deck.video_id.clone(),
+                                position_ms: deck.position_ms(),
+                                duration_ms: deck.duration_ms,
+                                buffer_ratio: deck.buffer_ratio(),
+                                play_seq: active_play_seq,
+                            });
+                        }
                     }
                 }
                 AudioCommand::SetVolume(v) => dsp.volume = v.clamp(0.0, 1.5),
@@ -646,22 +791,32 @@ fn run_audio_thread(
                 AudioCommand::SetEq(eq) => dsp.set_eq(eq),
                 AudioCommand::SetSpeed(s) => speed = s.clamp(0.5, 2.0),
                 AudioCommand::SetCrossfade(secs) => crossfade_secs = secs.min(12),
-                AudioCommand::SetNormalize(n) => dsp.normalize_enabled = n,
+                AudioCommand::SetNormalize(n) => dsp.set_normalize_enabled(n),
+                AudioCommand::SetTargetLufs(lufs) => dsp.set_target_lufs(lufs),
+                AudioCommand::SetFadeOnPause(enabled) => fade_on_pause = enabled,
                 AudioCommand::Stop => {
+                    play_cancel.store(true, Ordering::Relaxed);
+                    preload_cancel.store(true, Ordering::Relaxed);
+                    open_gen = open_gen.wrapping_add(1);
+                    preload_gen = preload_gen.wrapping_add(1);
+                    pause_while_loading = false;
                     active_deck = None;
                     next_deck = None;
-                    preload_gen = preload_gen.wrapping_add(1);
                     state = PlaybackState::Stopped;
                     playing_flag.store(false, Ordering::Relaxed);
-                    ring.lock().unwrap().clear();
-                    let _ = event_tx.send(AudioEvent::StateChanged(state));
+                    resume_fade_gain = 1.0;
+                    ring.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    let _ = event_tx.send(AudioEvent::StateChanged {
+                        state,
+                        play_seq: active_play_seq,
+                    });
                 }
             }
         }
 
         if state == PlaybackState::Playing {
             let need_frames = {
-                let q = ring.lock().unwrap();
+                let q = ring.lock().unwrap_or_else(|e| e.into_inner());
                 max_ring_samples.saturating_sub(q.len()) / 2
             };
 
@@ -676,7 +831,10 @@ fn run_audio_thread(
                     let cf_ms = (crossfade_secs as u64) * 1000;
                     for _ in 0..need_frames {
                         let rem_ms = deck.remaining_ms();
-                        let in_crossfade = cf_ms > 0 && next_deck.is_some() && rem_ms <= cf_ms;
+                        let in_crossfade = cf_ms > 0
+                            && deck.duration_ms > cf_ms
+                            && next_deck.is_some()
+                            && rem_ms <= cf_ms;
 
                         match deck.next_resampled_frame(out_sr, speed) {
                             Some((l1, r1)) => {
@@ -695,7 +853,12 @@ fn run_audio_thread(
                                 } else {
                                     (l1, r1)
                                 };
-                                let (pl, pr) = dsp.process_stereo(ml, mr);
+                                let (mut pl, mut pr) = dsp.process_stereo(ml, mr);
+                                if resume_fade_gain < 1.0 {
+                                    pl *= resume_fade_gain;
+                                    pr *= resume_fade_gain;
+                                    resume_fade_gain = (resume_fade_gain + resume_fade_step).min(1.0);
+                                }
                                 produced.push(pl);
                                 produced.push(pr);
                             }
@@ -710,7 +873,7 @@ fn run_audio_thread(
                                 } else if deck.is_finished() {
                                     if let Some(nd) = next_deck.take() {
                                         transitioned_vid = Some(nd.video_id.clone());
-                                        dsp.track_loudness_db = nd.loudness_db;
+                                        dsp.set_track_loudness(nd.loudness_db);
                                         *deck = nd;
                                         // Immediately pull first frame from new deck (true gapless!)
                                         if let Some((l, r)) = deck.next_resampled_frame(out_sr, speed) {
@@ -718,6 +881,8 @@ fn run_audio_thread(
                                             produced.push(pl);
                                             produced.push(pr);
                                         }
+                                        // Break so TransitionedToPreloaded is emitted before any error/end on the new deck.
+                                        break;
                                     } else {
                                         ended_vid = Some(deck.video_id.clone());
                                         break;
@@ -734,7 +899,7 @@ fn run_audio_thread(
                     if let Some(levels) = analyzer.push_stereo(&produced) {
                         spectrum.store(&levels);
                     }
-                    let mut q = ring.lock().unwrap();
+                    let mut q = ring.lock().unwrap_or_else(|e| e.into_inner());
                     q.extend(produced.iter().copied());
                 }
 
@@ -742,11 +907,15 @@ fn run_audio_thread(
                     active_deck = None;
                     state = PlaybackState::Loading;
                     playing_flag.store(false, Ordering::Relaxed);
-                    let _ = event_tx.send(AudioEvent::StateChanged(state));
+                    let _ = event_tx.send(AudioEvent::StateChanged {
+                        state,
+                        play_seq: active_play_seq,
+                    });
                     let _ = event_tx.send(AudioEvent::StreamFailed {
                         video_id: vid,
                         position_ms: pos_ms,
                         error,
+                        play_seq: active_play_seq,
                     });
                 } else if let Some(vid) = transitioned_vid {
                     let _ = event_tx.send(AudioEvent::TransitionedToPreloaded { video_id: vid });
@@ -754,8 +923,14 @@ fn run_audio_thread(
                     active_deck = None;
                     state = PlaybackState::Stopped;
                     playing_flag.store(false, Ordering::Relaxed);
-                    let _ = event_tx.send(AudioEvent::StateChanged(state));
-                    let _ = event_tx.send(AudioEvent::TrackEnded { video_id: vid });
+                    let _ = event_tx.send(AudioEvent::StateChanged {
+                        state,
+                        play_seq: active_play_seq,
+                    });
+                    let _ = event_tx.send(AudioEvent::TrackEnded {
+                        video_id: vid,
+                        play_seq: active_play_seq,
+                    });
                 }
             }
 
@@ -767,6 +942,7 @@ fn run_audio_thread(
                         position_ms: deck.position_ms(),
                         duration_ms: deck.duration_ms,
                         buffer_ratio: deck.buffer_ratio(),
+                        play_seq: active_play_seq,
                     });
                 }
             }
@@ -777,5 +953,38 @@ fn run_audio_thread(
             spectrum.decay_toward_zero(0.75);
             thread::sleep(Duration::from_millis(25));
         }
+    }
+}
+
+fn write_output_samples<T: Copy + Default>(
+    data: &mut [T],
+    out_channels: usize,
+    ring_cb: &Arc<Mutex<VecDeque<f32>>>,
+    playing_cb: &Arc<AtomicBool>,
+    convert: impl Fn(f32) -> T,
+) {
+    let zero = convert(0.0);
+    if !playing_cb.load(Ordering::Relaxed) {
+        data.fill(zero);
+        return;
+    }
+    if let Ok(mut q) = ring_cb.try_lock() {
+        let ch = out_channels.max(1);
+        let frames = data.len() / ch;
+        for f in 0..frames {
+            let l = q.pop_front().unwrap_or(0.0);
+            let r = q.pop_front().unwrap_or(0.0);
+            if ch == 1 {
+                data[f] = convert((l + r) * 0.5);
+            } else {
+                data[f * ch] = convert(l);
+                data[f * ch + 1] = convert(r);
+                for extra in 2..ch {
+                    data[f * ch + extra] = zero;
+                }
+            }
+        }
+    } else {
+        data.fill(zero);
     }
 }

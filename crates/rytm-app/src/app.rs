@@ -26,9 +26,10 @@ use rytm_windows::{
     apply_win11_window_style, delete_encrypted_cookie, is_window_actually_visible,
     load_encrypted_cookie, save_encrypted_cookie, set_start_with_windows,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tracing::{info, warn};
 
 pub fn np_lyrics_scroll_id() -> iced::widget::Id {
@@ -121,6 +122,15 @@ pub struct App {
     pub lyrics_loading: bool,
     pub lyrics_offset_ms: i64,
     preloaded_video_id: Option<String>,
+    play_seq: u64,
+    preload_seq: u64,
+    search_seq: u64,
+    suggest_seq: u64,
+    home_seq: u64,
+    explore_seq: u64,
+    playlist_seq: u64,
+    artist_seq: u64,
+    offline_inflight: HashSet<String>,
     pub video_player: Option<crate::video::VideoPlayer>,
     pub video_frame: Option<image::Handle>,
     pub video_loading: bool,
@@ -137,12 +147,17 @@ pub struct App {
     sleep_deadline: Option<Instant>,
     sleep_end_of_track: bool,
 
-    // Artwork & Dynamic Colors
+    // Artwork & Dynamic Colors (bounded FIFO caches)
     pub art_cache: HashMap<String, image::Handle>,
+    art_cache_order: VecDeque<String>,
     pub art_blurred: HashMap<String, image::Handle>,
+    art_blurred_order: VecDeque<String>,
     art_bytes: HashMap<String, Vec<u8>>,
+    art_bytes_order: VecDeque<String>,
     art_colors: HashMap<String, Color>,
+    art_colors_order: VecDeque<String>,
     art_inflight: HashSet<String>,
+    art_semaphore: Arc<Semaphore>,
     last_scrolled_lyric_key: Option<(String, usize)>,
     pub lyrics_viewport_h: f32,
     pub lyrics_viewport_w: f32,
@@ -189,6 +204,12 @@ impl App {
         audio.send(AudioCommand::SetSpeed(settings.playback_speed));
         audio.send(AudioCommand::SetCrossfade(settings.crossfade_secs));
         audio.send(AudioCommand::SetNormalize(settings.normalize_loudness));
+        audio.send(AudioCommand::SetTargetLufs(settings.target_lufs));
+        audio.send(AudioCommand::SetFadeOnPause(settings.fade_on_pause));
+
+        // Sweep stale partial/staging files left behind by interrupted sessions.
+        let sweep_dir = paths.audio_cache_dir.clone();
+        std::thread::spawn(move || sweep_stale_temp_files(&sweep_dir));
 
         let tray = TrayController::new().ok();
         let hotkeys = HotkeyManager::register_defaults().ok();
@@ -297,6 +318,15 @@ impl App {
             lyrics_loading: false,
             lyrics_offset_ms: 0,
             preloaded_video_id: None,
+            play_seq: 0,
+            preload_seq: 0,
+            search_seq: 0,
+            suggest_seq: 0,
+            home_seq: 1,
+            explore_seq: 0,
+            playlist_seq: 0,
+            artist_seq: 0,
+            offline_inflight: HashSet::new(),
             video_player: None,
             video_frame: None,
             video_loading: false,
@@ -313,10 +343,15 @@ impl App {
             sleep_deadline: None,
             sleep_end_of_track: false,
             art_cache: HashMap::new(),
+            art_cache_order: VecDeque::new(),
             art_blurred: HashMap::new(),
+            art_blurred_order: VecDeque::new(),
             art_bytes: HashMap::new(),
+            art_bytes_order: VecDeque::new(),
             art_colors: HashMap::new(),
+            art_colors_order: VecDeque::new(),
             art_inflight: HashSet::new(),
+            art_semaphore: Arc::new(Semaphore::new(8)),
             last_scrolled_lyric_key: None,
             lyrics_viewport_h: 560.0,
             lyrics_viewport_w: 500.0,
@@ -339,8 +374,13 @@ impl App {
             open_main.map(Message::WindowOpened),
             window::raw_id::<Message>(main_id)
                 .map(move |raw| Message::MainWindowHwnd(main_id, raw as isize)),
-            Self::fetch_home_task(client.clone(), None),
+            Self::fetch_home_task(client.clone(), None, app.home_seq),
         ];
+
+        if app.settings.start_minimized_to_tray && app.tray.is_some() && app.self_test.is_none() {
+            app.main_hidden = true;
+            tasks.push(window::set_mode(main_id, window::Mode::Hidden));
+        }
 
         if client.is_authenticated() {
             tasks.push(Self::fetch_account_task(client.clone()));
@@ -419,11 +459,6 @@ impl App {
 
     pub fn is_track_offline(&self, video_id: &str) -> bool {
         self.offline_tracks.iter().any(|t| t.video_id == video_id)
-    }
-
-    #[allow(dead_code)]
-    pub fn sleep_timer_active(&self) -> bool {
-        self.sleep_deadline.is_some() || self.sleep_end_of_track
     }
 
     pub fn sleep_timer_remaining_label(&self) -> Option<String> {
@@ -746,7 +781,8 @@ impl App {
                 match target {
                     Route::Explore if self.explore_feed.sections.is_empty() => {
                         self.explore_loading = true;
-                        Self::fetch_explore_task(self.client.clone())
+                        self.explore_seq = self.explore_seq.wrapping_add(1);
+                        Self::fetch_explore_task(self.client.clone(), self.explore_seq)
                     }
                     Route::Library => {
                         self.play_history = self.db.recent_history(80);
@@ -975,33 +1011,47 @@ impl App {
             // ---- Search & Home ----
             Message::SearchInputChanged(q) => {
                 self.search_query = q.clone();
+                self.suggest_seq = self.suggest_seq.wrapping_add(1);
+                let seq = self.suggest_seq;
                 if q.trim().len() >= 2 {
                     let client = self.client.clone();
                     Task::perform(
-                        async move { client.get_search_suggestions(&q).await.unwrap_or_default() },
-                        Message::SearchSuggestionsLoaded,
+                        async move {
+                            let suggestions =
+                                client.get_search_suggestions(&q).await.unwrap_or_default();
+                            Message::SearchSuggestionsLoaded { seq, suggestions }
+                        },
+                        |m| m,
                     )
                 } else {
                     self.search_suggestions.clear();
                     Task::none()
                 }
             }
-            Message::SearchSuggestionsLoaded(s) => {
-                self.search_suggestions = s;
+            Message::SearchSuggestionsLoaded { seq, suggestions } => {
+                if seq != self.suggest_seq {
+                    return Task::none();
+                }
+                self.search_suggestions = suggestions;
                 Task::none()
             }
             Message::SearchSuggestionClicked(s) => {
                 self.search_query = s;
                 self.search_suggestions.clear();
+                self.suggest_seq = self.suggest_seq.wrapping_add(1);
                 self.run_search()
             }
             Message::SearchSubmit => {
                 self.search_suggestions.clear();
+                self.suggest_seq = self.suggest_seq.wrapping_add(1);
                 self.run_search()
             }
-            Message::SearchLoaded(res) => {
+            Message::SearchLoaded { seq, result } => {
+                if seq != self.search_seq {
+                    return Task::none();
+                }
                 self.search_loading = false;
-                match res {
+                match result {
                     Ok(sr) => {
                         let urls = collect_search_thumbs(&sr);
                         self.search_results = Some(sr);
@@ -1013,9 +1063,12 @@ impl App {
                     }
                 }
             }
-            Message::HomeLoaded(res) => {
+            Message::HomeLoaded { seq, result } => {
+                if seq != self.home_seq {
+                    return Task::none();
+                }
                 self.home_loading = false;
-                match res {
+                match result {
                     Ok(feed) => {
                         let urls = collect_feed_thumbs(&feed);
                         self.home_feed = feed;
@@ -1027,9 +1080,12 @@ impl App {
                     }
                 }
             }
-            Message::ExploreLoaded(res) => {
+            Message::ExploreLoaded { seq, result } => {
+                if seq != self.explore_seq {
+                    return Task::none();
+                }
                 self.explore_loading = false;
-                match res {
+                match result {
                     Ok(feed) => {
                         let urls = collect_feed_thumbs(&feed);
                         self.explore_feed = feed;
@@ -1049,27 +1105,32 @@ impl App {
                 self.explore_category_title = Some(title);
                 self.explore_loading = true;
                 self.explore_feed = HomeFeed::default();
+                self.explore_seq = self.explore_seq.wrapping_add(1);
+                let seq = self.explore_seq;
                 let client = self.client.clone();
                 Task::perform(
                     async move {
-                        client
+                        let result = client
                             .get_browse_feed(&browse_id, params.as_deref())
                             .await
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| e.to_string());
+                        Message::ExploreLoaded { seq, result }
                     },
-                    Message::ExploreLoaded,
+                    |m| m,
                 )
             }
             Message::ExploreReset => {
                 self.explore_category_title = None;
                 self.explore_loading = true;
                 self.explore_feed = HomeFeed::default();
-                Self::fetch_explore_task(self.client.clone())
+                self.explore_seq = self.explore_seq.wrapping_add(1);
+                Self::fetch_explore_task(self.client.clone(), self.explore_seq)
             }
             Message::MoodChipSelected(params) => {
                 self.selected_mood_params = params.clone();
                 self.home_loading = true;
-                Self::fetch_home_task(self.client.clone(), params)
+                self.home_seq = self.home_seq.wrapping_add(1);
+                Self::fetch_home_task(self.client.clone(), params, self.home_seq)
             }
 
             // ---- Detail Pages ----
@@ -1077,6 +1138,8 @@ impl App {
                 self.context_menu = None;
                 self.playlist_filter.clear();
                 self.playlist_sort = PlaylistSort::Default;
+                self.playlist_seq = self.playlist_seq.wrapping_add(1);
+                let seq = self.playlist_seq;
                 if self.route != Route::Playlist(id.clone()) {
                     self.nav_back.push(self.route.clone());
                     self.nav_forward.clear();
@@ -1094,17 +1157,20 @@ impl App {
                     let client = self.client.clone();
                     Task::perform(
                         async move {
-                            client
+                            let result = client
                                 .get_playlist_or_album(&id)
                                 .await
-                                .map_err(|e| e.to_string())
+                                .map_err(|e| e.to_string());
+                            Message::PlaylistLoaded { seq, result }
                         },
-                        Message::PlaylistLoaded,
+                        |m| m,
                     )
                 }
             }
             Message::OpenArtist(id) => {
                 self.context_menu = None;
+                self.artist_seq = self.artist_seq.wrapping_add(1);
+                let seq = self.artist_seq;
                 if self.route != Route::Artist(id.clone()) {
                     self.nav_back.push(self.route.clone());
                     self.nav_forward.clear();
@@ -1113,8 +1179,11 @@ impl App {
                 self.active_artist = None;
                 let client = self.client.clone();
                 Task::perform(
-                    async move { client.get_artist(&id).await.map_err(|e| e.to_string()) },
-                    Message::ArtistLoaded,
+                    async move {
+                        let result = client.get_artist(&id).await.map_err(|e| e.to_string());
+                        Message::ArtistLoaded { seq, result }
+                    },
+                    |m| m,
                 )
             }
             Message::OpenCard(card) => match card.kind {
@@ -1169,46 +1238,56 @@ impl App {
                     })
                 }
             },
-            Message::PlaylistLoaded(res) => match res {
-                Ok(pl) => {
-                    let urls = collect_playlist_thumbs(&pl);
-                    self.active_playlist = Some(pl);
-                    self.enqueue_artwork_downloads(urls)
+            Message::PlaylistLoaded { seq, result } => {
+                if seq != self.playlist_seq {
+                    return Task::none();
                 }
-                Err(e) => {
-                    self.show_toast(format!("Failed to load playlist: {e}"));
-                    Task::none()
-                }
-            },
-            Message::ArtistLoaded(res) => match res {
-                Ok(art) => {
-                    let mut urls = Vec::new();
-                    if let Some(u) = &art.thumbnail_url {
-                        urls.push(u.clone());
+                match result {
+                    Ok(pl) => {
+                        let urls = collect_playlist_thumbs(&pl);
+                        self.active_playlist = Some(pl);
+                        self.enqueue_artwork_downloads(urls)
                     }
-                    for t in &art.top_songs {
-                        if let Some(u) = &t.thumbnail_url {
+                    Err(e) => {
+                        self.show_toast(format!("Failed to load playlist: {e}"));
+                        Task::none()
+                    }
+                }
+            }
+            Message::ArtistLoaded { seq, result } => {
+                if seq != self.artist_seq {
+                    return Task::none();
+                }
+                match result {
+                    Ok(art) => {
+                        let mut urls = Vec::new();
+                        if let Some(u) = &art.thumbnail_url {
                             urls.push(u.clone());
                         }
-                    }
-                    for c in art
-                        .albums
-                        .iter()
-                        .chain(art.singles.iter())
-                        .chain(art.related_artists.iter())
-                    {
-                        if let Some(u) = &c.thumbnail_url {
-                            urls.push(u.clone());
+                        for t in &art.top_songs {
+                            if let Some(u) = &t.thumbnail_url {
+                                urls.push(u.clone());
+                            }
                         }
+                        for c in art
+                            .albums
+                            .iter()
+                            .chain(art.singles.iter())
+                            .chain(art.related_artists.iter())
+                        {
+                            if let Some(u) = &c.thumbnail_url {
+                                urls.push(u.clone());
+                            }
+                        }
+                        self.active_artist = Some(art);
+                        self.enqueue_artwork_downloads(urls)
                     }
-                    self.active_artist = Some(art);
-                    self.enqueue_artwork_downloads(urls)
+                    Err(e) => {
+                        self.show_toast(format!("Failed to load artist: {e}"));
+                        Task::none()
+                    }
                 }
-                Err(e) => {
-                    self.show_toast(format!("Failed to load artist: {e}"));
-                    Task::none()
-                }
-            },
+            }
             Message::LibraryPlaylistsLoaded(res) => {
                 if let Ok(list) = res {
                     let urls: Vec<String> = list
@@ -1315,16 +1394,14 @@ impl App {
                 self.context_menu = None;
                 self.show_toast(format!("Playing next: {}", track.title));
                 self.queue.play_next(track);
-                self.preloaded_video_id = None;
-                self.audio.send(AudioCommand::ClearPreload);
+                self.clear_preload();
                 Task::none()
             }
             Message::AddToQueue(track) => {
                 self.context_menu = None;
                 self.show_toast(format!("Added to Queue: {}", track.title));
                 self.queue.add_to_queue(track);
-                self.preloaded_video_id = None;
-                self.audio.send(AudioCommand::ClearPreload);
+                self.clear_preload();
                 Task::none()
             }
             Message::StartRadio(track) => {
@@ -1340,8 +1417,7 @@ impl App {
                     // Keep the current song playing smoothly without restarting from 0:00!
                     self.queue.context_label = Some(format!("Radio • {}", track.title));
                     self.queue.context_queue.clear();
-                    self.preloaded_video_id = None;
-                    self.audio.send(AudioCommand::ClearPreload);
+                    self.clear_preload();
                     self.show_toast(format!("Starting Radio from {}", track.title));
                     self.spawn_radio_fetch(track.video_id)
                 } else {
@@ -1360,7 +1436,7 @@ impl App {
                 match self.playback_state {
                     PlaybackState::Playing => {
                         self.audio.send(AudioCommand::Pause);
-                        self.video_player = None;
+                        self.stop_video(false);
                     }
                     PlaybackState::Paused => {
                         self.audio.send(AudioCommand::Resume);
@@ -1452,15 +1528,13 @@ impl App {
             }
             Message::ToggleShuffle => {
                 self.queue.toggle_shuffle();
-                self.preloaded_video_id = None;
-                self.audio.send(AudioCommand::ClearPreload);
+                self.clear_preload();
                 self.sync_external_states(false);
                 Task::none()
             }
             Message::CycleRepeat => {
                 self.queue.cycle_repeat();
-                self.preloaded_video_id = None;
-                self.audio.send(AudioCommand::ClearPreload);
+                self.clear_preload();
                 self.sync_external_states(false);
                 Task::none()
             }
@@ -1488,35 +1562,30 @@ impl App {
             Message::MovePriorityUp(idx) => {
                 if idx > 0 {
                     self.queue.move_priority(idx, idx - 1);
-                    self.preloaded_video_id = None;
-                    self.audio.send(AudioCommand::ClearPreload);
+                    self.clear_preload();
                 }
                 Task::none()
             }
             Message::MovePriorityDown(idx) => {
                 if idx + 1 < self.queue.priority_queue.len() {
                     self.queue.move_priority(idx, idx + 1);
-                    self.preloaded_video_id = None;
-                    self.audio.send(AudioCommand::ClearPreload);
+                    self.clear_preload();
                 }
                 Task::none()
             }
             Message::RemovePriority(idx) => {
                 self.queue.remove_priority(idx);
-                self.preloaded_video_id = None;
-                self.audio.send(AudioCommand::ClearPreload);
+                self.clear_preload();
                 Task::none()
             }
             Message::RemoveContext(idx) => {
                 self.queue.remove_context(idx);
-                self.preloaded_video_id = None;
-                self.audio.send(AudioCommand::ClearPreload);
+                self.clear_preload();
                 Task::none()
             }
             Message::ClearPriorityQueue => {
                 self.queue.clear_priority();
-                self.preloaded_video_id = None;
-                self.audio.send(AudioCommand::ClearPreload);
+                self.clear_preload();
                 Task::none()
             }
             Message::SwitchSongVideoVariant => {
@@ -1598,10 +1667,9 @@ impl App {
                 self.ffmpeg_error = None;
                 let progress = std::sync::Arc::new(crate::video::FfmpegDownloadState::default());
                 self.ffmpeg_progress = Some(progress.clone());
-                let http = self.client.http().clone();
                 let dest_dir = self.paths.bin_dir.clone();
                 Task::perform(
-                    crate::video::download_ffmpeg(http, dest_dir, progress),
+                    crate::video::download_ffmpeg(dest_dir, progress),
                     Message::FfmpegDownloadFinished,
                 )
             }
@@ -1611,6 +1679,7 @@ impl App {
                 match result {
                     Ok(path) => {
                         tracing::info!("FFmpeg downloaded to {}", path.display());
+                        crate::video::VideoPlayer::invalidate_ffmpeg_cache();
                         self.ffmpeg_error = None;
                         if self.popover == ActivePopover::FfmpegMissing {
                             self.popover = ActivePopover::None;
@@ -1637,8 +1706,31 @@ impl App {
                 video_id,
                 start_ms,
                 preload,
+                seq,
                 result,
             } => {
+                // Guard BOTH Ok and Err branches against stale async resolves.
+                if preload {
+                    if seq != self.preload_seq
+                        || self
+                            .queue
+                            .peek_next()
+                            .map(|t| t.video_id.as_str())
+                            != Some(video_id.as_str())
+                    {
+                        return Task::none();
+                    }
+                } else if seq != self.play_seq
+                    || self
+                        .queue
+                        .current
+                        .as_ref()
+                        .map(|t| t.video_id.as_str())
+                        != Some(video_id.as_str())
+                {
+                    return Task::none();
+                }
+
                 match result {
                     Ok(ready) => {
                         let spec = match ready {
@@ -1661,9 +1753,9 @@ impl App {
                             } => {
                                 use std::sync::atomic::{AtomicU64, Ordering};
                                 static TEMP_PART_SEQ: AtomicU64 = AtomicU64::new(1);
-                                let seq = TEMP_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+                                let part_seq = TEMP_PART_SEQ.fetch_add(1, Ordering::Relaxed);
                                 let temp_path = self.paths.audio_cache_dir.join(format!(
-                                    "{video_id}_{}_{seq}.part",
+                                    "{video_id}_{}_{part_seq}.part",
                                     std::process::id()
                                 ));
                                 let final_cache_path = Some(
@@ -1683,27 +1775,19 @@ impl App {
                         };
 
                         if preload {
-                            if self
-                                .queue
-                                .peek_next()
-                                .map(|t| t.video_id.as_str())
-                                == Some(video_id.as_str())
-                            {
-                                self.audio.send(AudioCommand::PreloadNext { spec });
-                            }
-                        } else if self
-                            .queue
-                            .current
-                            .as_ref()
-                            .map(|t| t.video_id.as_str())
-                            == Some(video_id.as_str())
-                        {
-                            self.audio.send(AudioCommand::Play { spec, start_ms });
+                            self.audio.send(AudioCommand::PreloadNext { spec });
+                        } else {
+                            self.audio.send(AudioCommand::Play {
+                                spec,
+                                start_ms,
+                                play_seq: seq,
+                            });
                         }
                     }
                     Err(e) => {
                         if !preload {
                             self.playback_state = PlaybackState::Stopped;
+                            self.stop_video(true);
                             self.show_toast(format!("Could not play track: {e}"));
                         }
                     }
@@ -1719,8 +1803,17 @@ impl App {
                 if self.radio_fetching_for.as_deref() == Some(for_video_id.as_str()) {
                     self.radio_fetching_for = None;
                 }
+                if self
+                    .queue
+                    .current
+                    .as_ref()
+                    .map(|t| t.video_id.as_str())
+                    != Some(for_video_id.as_str())
+                {
+                    return Task::none();
+                }
                 if let Some(cur) = self.queue.current.as_mut() {
-                    if cur.video_id == for_video_id && cur.counterpart_video_id.is_none() {
+                    if cur.counterpart_video_id.is_none() {
                         cur.counterpart_video_id = counterpart_video_id;
                     }
                 }
@@ -1890,7 +1983,13 @@ impl App {
                         == Some(url.as_str());
 
                     if let Some(col) = dominant_color {
-                        self.art_colors.insert(url.clone(), col);
+                        cache_insert_fifo(
+                            &mut self.art_colors,
+                            &mut self.art_colors_order,
+                            url.clone(),
+                            col,
+                            500,
+                        );
                         if is_current {
                             self.anim.ambient_target = col;
                             self.last_anim_instant = Instant::now();
@@ -1903,8 +2002,20 @@ impl App {
                     }
 
                     let handle = image::Handle::from_bytes(bytes.clone());
-                    self.art_cache.insert(url.clone(), handle);
-                    self.art_bytes.insert(url.clone(), bytes.clone());
+                    cache_insert_fifo(
+                        &mut self.art_cache,
+                        &mut self.art_cache_order,
+                        url.clone(),
+                        handle,
+                        300,
+                    );
+                    cache_insert_fifo(
+                        &mut self.art_bytes,
+                        &mut self.art_bytes_order,
+                        url.clone(),
+                        bytes.clone(),
+                        8,
+                    );
 
                     if is_current {
                         self.push_smtc_metadata();
@@ -1921,8 +2032,13 @@ impl App {
                 height,
                 rgba,
             } => {
-                self.art_blurred
-                    .insert(url, image::Handle::from_rgba(width, height, rgba));
+                cache_insert_fifo(
+                    &mut self.art_blurred,
+                    &mut self.art_blurred_order,
+                    url,
+                    image::Handle::from_rgba(width, height, rgba),
+                    12,
+                );
                 Task::none()
             }
 
@@ -2003,6 +2119,10 @@ impl App {
             }
             Message::DownloadOffline(track) => {
                 self.context_menu = None;
+                if self.offline_inflight.contains(&track.video_id) {
+                    self.show_toast(format!("Already downloading '{}'...", track.title));
+                    return Task::none();
+                }
                 self.show_toast(format!("Downloading '{}' for offline...", track.title));
                 self.spawn_offline_download(track)
             }
@@ -2011,25 +2131,29 @@ impl App {
                     let tracks: Vec<Track> = pl
                         .tracks
                         .iter()
-                        .filter(|t| !self.is_track_offline(&t.video_id))
+                        .filter(|t| {
+                            !self.is_track_offline(&t.video_id)
+                                && !self.offline_inflight.contains(&t.video_id)
+                        })
                         .take(25)
                         .cloned()
                         .collect();
                     if tracks.is_empty() {
-                        self.show_toast("All tracks in this playlist are already downloaded.".into());
+                        self.show_toast("All tracks in this playlist are already downloaded or queued.".into());
                         return Task::none();
                     }
                     self.show_toast(format!("Downloading {} tracks offline...", tracks.len()));
-                    let tasks: Vec<_> = tracks
-                        .into_iter()
-                        .map(|t| self.spawn_offline_download(t))
-                        .collect();
+                    let mut tasks = Vec::with_capacity(tracks.len());
+                    for t in tracks {
+                        tasks.push(self.spawn_offline_download(t));
+                    }
                     Task::batch(tasks)
                 } else {
                     Task::none()
                 }
             }
             Message::OfflineDownloadFinished { track, result } => {
+                self.offline_inflight.remove(&track.video_id);
                 match result {
                     Ok((path, size)) => {
                         let _ = self.db.record_offline_track(&track, &path, size);
@@ -2474,11 +2598,14 @@ impl App {
             }
             Message::SetTargetLufs(lufs) => {
                 self.settings.target_lufs = lufs.clamp(-18.0, -10.0);
+                self.audio
+                    .send(AudioCommand::SetTargetLufs(self.settings.target_lufs));
                 let _ = self.db.save_settings(&self.settings);
                 Task::none()
             }
             Message::ToggleFadeOnPause(on) => {
                 self.settings.fade_on_pause = on;
+                self.audio.send(AudioCommand::SetFadeOnPause(on));
                 let _ = self.db.save_settings(&self.settings);
                 Task::none()
             }
@@ -2652,7 +2779,8 @@ impl App {
                 self.liked_songs.clear();
                 self.popover = ActivePopover::None;
                 self.show_toast("Signed out — now browsing anonymously".into());
-                Self::fetch_home_task(self.client.clone(), None)
+                self.home_seq = self.home_seq.wrapping_add(1);
+                Self::fetch_home_task(self.client.clone(), None, self.home_seq)
             }
             Message::AccountInfoLoaded(info) => {
                 let was_signed_in = self.account.signed_in;
@@ -2710,7 +2838,10 @@ impl App {
             }
             Message::RestartToInstallUpdate => {
                 if let Some(upd) = &self.ready_update {
-                    match crate::updater::launch_installer_and_restart(&upd.installer_path) {
+                    match crate::updater::launch_installer_and_restart(
+                        &upd.installer_path,
+                        upd.sha256_verified,
+                    ) {
                         Ok(()) => return iced::exit(),
                         Err(e) => self.show_toast(format!("Could not launch updater: {e}")),
                     }
@@ -2768,9 +2899,13 @@ impl App {
             }
             }
             Message::OpenUpdatePage(url) => {
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &url])
-                    .spawn();
+                if is_safe_http_url(&url) {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "", &url])
+                        .spawn();
+                } else {
+                    self.show_toast("Refused to open invalid update URL".into());
+                }
                 Task::none()
             }
             Message::DismissToast => {
@@ -2995,9 +3130,10 @@ impl App {
         self.client.set_cookie(Some(cookie));
         self.account.signed_in = true;
         self.show_toast("Signed in to YouTube Music!".into());
+        self.home_seq = self.home_seq.wrapping_add(1);
         Task::batch([
             Self::fetch_account_task(self.client.clone()),
-            Self::fetch_home_task(self.client.clone(), None),
+            Self::fetch_home_task(self.client.clone(), None, self.home_seq),
             Self::fetch_library_playlists_task(self.client.clone()),
             Self::fetch_liked_songs_task(self.client.clone()),
         ])
@@ -3008,6 +3144,8 @@ impl App {
         if q.is_empty() {
             return Task::none();
         }
+        self.search_suggestions.clear();
+        self.suggest_seq = self.suggest_seq.wrapping_add(1);
         if self.route != Route::Search {
             self.nav_back.push(self.route.clone());
             self.nav_forward.clear();
@@ -3017,11 +3155,22 @@ impl App {
         self.recent_searches.insert(0, q.clone());
         self.recent_searches.truncate(8);
         self.search_loading = true;
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let seq = self.search_seq;
         let client = self.client.clone();
         Task::perform(
-            async move { client.search(&q).await.map_err(|e| e.to_string()) },
-            Message::SearchLoaded,
+            async move {
+                let result = client.search(&q).await.map_err(|e| e.to_string());
+                Message::SearchLoaded { seq, result }
+            },
+            |m| m,
         )
+    }
+
+    fn clear_preload(&mut self) {
+        self.preloaded_video_id = None;
+        self.preload_seq = self.preload_seq.wrapping_add(1);
+        self.audio.send(AudioCommand::ClearPreload);
     }
 
     fn start_current_track(&mut self, start_ms: u64) -> Task<Message> {
@@ -3033,13 +3182,14 @@ impl App {
         if self.route == Route::Recap {
             self.refresh_recap();
         }
+        self.play_seq = self.play_seq.wrapping_add(1);
+        let play_seq = self.play_seq;
         self.position_ms = start_ms;
         self.duration_ms = track.duration_ms;
         self.playback_state = PlaybackState::Loading;
         self.preloaded_video_id = None;
-        self.video_player = None;
-        self.video_frame = None;
-        self.video_loading = false;
+        self.preload_seq = self.preload_seq.wrapping_add(1);
+        self.stop_video(true);
         self.stream_retry_for = Some(track.video_id.clone());
         self.stream_retry_count = 0;
         self.anim.trigger_track_change(self.settings.animations_enabled);
@@ -3059,7 +3209,7 @@ impl App {
             }
         }
 
-        let mut tasks = vec![self.resolve_stream_task(&track, start_ms, false)];
+        let mut tasks = vec![self.resolve_stream_task(&track, start_ms, false, play_seq)];
         if track.video_type == MusicVideoType::OmvVideo {
             tasks.push(self.start_video_at(track.video_id.clone(), start_ms));
         }
@@ -3185,8 +3335,14 @@ impl App {
         )
     }
 
-    fn resolve_stream_task(&self, track: &Track, start_ms: u64, preload: bool) -> Task<Message> {
-        self.resolve_stream_task_mode(track, start_ms, preload, false)
+    fn resolve_stream_task(
+        &self,
+        track: &Track,
+        start_ms: u64,
+        preload: bool,
+        seq: u64,
+    ) -> Task<Message> {
+        self.resolve_stream_task_mode(track, start_ms, preload, seq, false)
     }
 
     fn resolve_stream_task_mode(
@@ -3194,6 +3350,7 @@ impl App {
         track: &Track,
         start_ms: u64,
         preload: bool,
+        seq: u64,
         prefer_yt_dlp: bool,
     ) -> Task<Message> {
         let vid = track.video_id.clone();
@@ -3205,6 +3362,7 @@ impl App {
                 video_id: vid,
                 start_ms,
                 preload,
+                seq,
                 result: Ok(ResolvedAudioReady::Local {
                     path: offline,
                     loudness_db: track.loudness_db,
@@ -3219,6 +3377,7 @@ impl App {
                 video_id: vid,
                 start_ms,
                 preload,
+                seq,
                 result: Ok(ResolvedAudioReady::Local {
                     path: cached,
                     loudness_db: track.loudness_db,
@@ -3250,6 +3409,7 @@ impl App {
                     video_id: vid,
                     start_ms,
                     preload,
+                    seq,
                     result: res,
                 }
             },
@@ -3257,31 +3417,63 @@ impl App {
         )
     }
 
-    fn spawn_offline_download(&self, track: Track) -> Task<Message> {
+    fn spawn_offline_download(&mut self, track: Track) -> Task<Message> {
+        let vid = track.video_id.clone();
+        if !self.offline_inflight.insert(vid.clone()) {
+            return Task::none();
+        }
         let resolver = self.stream_resolver.clone();
-        let http = self.client.http().clone();
         let quality = self.settings.audio_quality;
         let out_dir = self
             .settings
             .offline_dir
             .clone()
             .unwrap_or_else(|| self.paths.default_offline_dir.clone());
-        let vid = track.video_id.clone();
 
         Task::perform(
             async move {
+                use tokio::io::AsyncWriteExt;
                 let res = (async {
                     let stream = resolver.resolve(&vid, quality).await?;
                     tokio::fs::create_dir_all(&out_dir).await?;
                     let dest = out_dir.join(format!("{vid}.m4a"));
-                    let mut req = http.get(&stream.url).timeout(Duration::from_secs(120));
+                    let part = out_dir.join(format!("{vid}.part"));
+                    let http = reqwest::Client::builder()
+                        .connect_timeout(Duration::from_secs(15))
+                        .build()?;
+                    let mut req = http.get(&stream.url);
                     if let Some(ua) = &stream.user_agent {
                         req = req.header("User-Agent", ua);
                     }
-                    let bytes = req.send().await?.error_for_status()?.bytes().await?;
-                    let len = bytes.len() as u64;
-                    tokio::fs::write(&dest, &bytes).await?;
-                    Ok::<_, anyhow::Error>((dest, len))
+                    let mut resp = tokio::time::timeout(Duration::from_secs(15), req.send())
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Offline download timed out while connecting"))??
+                        .error_for_status()?;
+                    let mut file = tokio::fs::File::create(&part).await?;
+                    let mut total_len = 0u64;
+                    let write_res: anyhow::Result<()> = async {
+                        while let Some(chunk) =
+                            tokio::time::timeout(Duration::from_secs(30), resp.chunk())
+                                .await
+                                .map_err(|_| {
+                                    anyhow::anyhow!("Offline download stalled (30s idle)")
+                                })??
+                        {
+                            file.write_all(&chunk).await?;
+                            total_len += chunk.len() as u64;
+                        }
+                        file.flush().await?;
+                        Ok(())
+                    }
+                    .await;
+                    drop(file);
+                    if let Err(e) = write_res {
+                        let _ = tokio::fs::remove_file(&part).await;
+                        return Err(e);
+                    }
+                    let _ = tokio::fs::remove_file(&dest).await;
+                    tokio::fs::rename(&part, &dest).await?;
+                    Ok::<_, anyhow::Error>((dest, total_len))
                 })
                 .await
                 .map_err(|e| e.to_string());
@@ -3307,9 +3499,16 @@ impl App {
         self.audio.send(AudioCommand::SetSpeed(self.settings.playback_speed));
         self.audio.send(AudioCommand::SetCrossfade(self.settings.crossfade_secs));
         self.audio.send(AudioCommand::SetNormalize(self.settings.normalize_loudness));
+        self.audio
+            .send(AudioCommand::SetTargetLufs(self.settings.target_lufs));
+        self.audio
+            .send(AudioCommand::SetFadeOnPause(self.settings.fade_on_pause));
         self.queue.autoplay_radio = self.settings.autoplay_radio;
         self.stream_resolver.set_allow_yt_dlp(self.settings.yt_dlp_fallback);
         self.discord.update(PresenceUpdate::SetEnabled(self.settings.discord_rpc_enabled));
+        if !self.settings.animations_enabled {
+            self.anim.snap_all();
+        }
         let _ = rytm_windows::set_start_with_windows(self.settings.start_with_windows);
     }
 
@@ -3320,6 +3519,7 @@ impl App {
         if let Some((_, exp)) = &self.toast {
             if Instant::now() >= *exp {
                 self.toast = None;
+                self.anim.toast_t = 0.0;
             }
         }
 
@@ -3344,7 +3544,10 @@ impl App {
         // 1. Drain Audio Engine events
         while let Ok(ev) = self.audio_rx.try_recv() {
             match ev {
-                AudioEvent::StateChanged(st) => {
+                AudioEvent::StateChanged { state: st, play_seq } => {
+                    if play_seq != self.play_seq {
+                        continue;
+                    }
                     self.playback_state = st;
                     match st {
                         PlaybackState::Paused => self.stop_video(false),
@@ -3366,11 +3569,22 @@ impl App {
                     self.sync_external_states(true);
                 }
                 AudioEvent::Position {
+                    video_id,
                     position_ms,
                     duration_ms,
                     buffer_ratio,
-                    ..
+                    play_seq,
                 } => {
+                    if play_seq != self.play_seq
+                        || self
+                            .queue
+                            .current
+                            .as_ref()
+                            .map(|t| t.video_id.as_str())
+                            != Some(video_id.as_str())
+                    {
+                        continue;
+                    }
                     self.position_ms = position_ms;
                     self.anim.buffer_target_ratio = buffer_ratio.clamp(0.0, 1.0);
                     if duration_ms > 0 {
@@ -3391,7 +3605,14 @@ impl App {
                         if let Some(next_track) = self.queue.peek_next().cloned() {
                             if self.preloaded_video_id.as_deref() != Some(next_track.video_id.as_str()) {
                                 self.preloaded_video_id = Some(next_track.video_id.clone());
-                                tasks.push(self.resolve_stream_task(&next_track, 0, true));
+                                self.preload_seq = self.preload_seq.wrapping_add(1);
+                                let preload_seq = self.preload_seq;
+                                tasks.push(self.resolve_stream_task(
+                                    &next_track,
+                                    0,
+                                    true,
+                                    preload_seq,
+                                ));
                             }
                         }
                     }
@@ -3404,11 +3625,6 @@ impl App {
                     tasks.push(scroll_task);
                 }
                 AudioEvent::TransitionedToPreloaded { video_id } => {
-                    if self.sleep_end_of_track {
-                        self.sleep_end_of_track = false;
-                        self.audio.send(AudioCommand::Pause);
-                        self.show_toast("Sleep Timer paused at end of track".into());
-                    }
                     // Guard against stale preloaded transitions if queue changed while playing
                     let expected_next = self.queue.peek_next().map(|t| t.video_id.clone());
                     if expected_next.as_deref() != Some(video_id.as_str()) {
@@ -3416,6 +3632,11 @@ impl App {
                             "Ignoring mismatched preloaded transition {video_id} (expected {expected_next:?})"
                         );
                         continue;
+                    }
+                    if self.sleep_end_of_track {
+                        self.sleep_end_of_track = false;
+                        self.audio.send(AudioCommand::Pause);
+                        self.show_toast("Sleep Timer paused at end of track".into());
                     }
                     let _ = self.queue.next_track(false);
                     self.stop_video(true);
@@ -3457,11 +3678,12 @@ impl App {
                                 self.lyrics_loading = true;
                                 let fetcher = self.lyrics_fetcher.clone();
                                 let vid = cur.video_id.clone();
+                                let cur_for_lyrics = cur.clone();
                                 let prio = self.settings.lyrics_provider_priority;
                                 tasks.push(Task::perform(
                                     async move {
                                         let res = fetcher
-                                            .fetch_for_track_with_priority(&cur, prio)
+                                            .fetch_for_track_with_priority(&cur_for_lyrics, prio)
                                             .await
                                             .map_err(|e| e.to_string());
                                         Message::LyricsLoaded {
@@ -3471,6 +3693,16 @@ impl App {
                                     },
                                     |m| m,
                                 ));
+                            } else {
+                                self.lyrics_loading = false;
+                            }
+                            if let Some(url) = &cur.thumbnail_url {
+                                if !self.art_blurred.contains_key(url) {
+                                    if let Some(bytes) = self.art_bytes.get(url).cloned() {
+                                        tasks.push(Self::blur_backdrop_task(url.clone(), bytes));
+                                    }
+                                }
+                                tasks.push(self.enqueue_artwork_downloads(vec![url.clone()]));
                             }
                             if self.queue.needs_radio_refill() {
                                 tasks.push(self.spawn_radio_fetch(video_id.clone()));
@@ -3481,12 +3713,17 @@ impl App {
                         }
                     }
                 }
-                AudioEvent::TrackEnded { video_id } => {
-                    // Ignore stale TrackEnded events from a previous track after user switched songs
-                    if self.queue.current.as_ref().map(|t| t.video_id.as_str())
-                        != Some(video_id.as_str())
+                AudioEvent::TrackEnded { video_id, play_seq } => {
+                    // Ignore stale TrackEnded events from a previous playback or track
+                    if play_seq != self.play_seq
+                        || self
+                            .queue
+                            .current
+                            .as_ref()
+                            .map(|t| t.video_id.as_str())
+                            != Some(video_id.as_str())
                     {
-                        warn!("Ignoring stale TrackEnded for {video_id}");
+                        warn!("Ignoring stale TrackEnded for {video_id} (seq={play_seq}, cur={})", self.play_seq);
                         continue;
                     }
                     if self.sleep_end_of_track {
@@ -3500,12 +3737,13 @@ impl App {
                     video_id,
                     position_ms,
                     error,
+                    play_seq,
                 } => {
                     let Some(cur) = self.queue.current.clone() else {
                         continue;
                     };
-                    if cur.video_id != video_id {
-                        warn!("Ignoring stale StreamFailed for {video_id}: {error}");
+                    if play_seq != self.play_seq || cur.video_id != video_id {
+                        warn!("Ignoring stale StreamFailed for {video_id} (seq={play_seq}): {error}");
                         continue;
                     }
                     if self.stream_retry_for.as_deref() != Some(video_id.as_str()) {
@@ -3515,6 +3753,8 @@ impl App {
                     if self.stream_retry_count < 2 {
                         self.stream_retry_count += 1;
                         let attempt = self.stream_retry_count;
+                        self.play_seq = self.play_seq.wrapping_add(1);
+                        let retry_seq = self.play_seq;
                         warn!(
                             "Mid-song stream error for {video_id} at {position_ms}ms ({error}) — auto-reconnecting (attempt {attempt}/2)"
                         );
@@ -3522,7 +3762,13 @@ impl App {
                             .invalidate(&video_id, self.settings.audio_quality);
                         self.playback_state = PlaybackState::Loading;
                         self.show_toast(format!("Stream interrupted — reconnecting ({attempt}/2)…"));
-                        tasks.push(self.resolve_stream_task_mode(&cur, position_ms, false, true));
+                        tasks.push(self.resolve_stream_task_mode(
+                            &cur,
+                            position_ms,
+                            false,
+                            retry_seq,
+                            true,
+                        ));
                     } else {
                         warn!(
                             "Mid-song stream failed permanently for {video_id} at {position_ms}ms: {error}"
@@ -3585,14 +3831,12 @@ impl App {
                 SmtcCommand::Seek(ms) => tasks.push(self.update(Message::SeekMs(ms))),
                 SmtcCommand::SetShuffle(on) => {
                     self.queue.set_shuffle(on);
-                    self.preloaded_video_id = None;
-                    self.audio.send(AudioCommand::ClearPreload);
+                    self.clear_preload();
                     self.sync_external_states(false);
                 }
                 SmtcCommand::SetRepeat(r) => {
                     self.queue.repeat = r;
-                    self.preloaded_video_id = None;
-                    self.audio.send(AudioCommand::ClearPreload);
+                    self.clear_preload();
                     self.sync_external_states(false);
                 }
             }
@@ -3792,7 +4036,6 @@ impl App {
     fn enqueue_artwork_downloads(&mut self, urls: Vec<String>) -> Task<Message> {
         let mut tasks = Vec::new();
         let art_dir = self.paths.thumb_cache_dir.clone();
-        let _ = std::fs::create_dir_all(&art_dir);
 
         for url in urls.into_iter().take(120) {
             if url.is_empty()
@@ -3803,20 +4046,24 @@ impl App {
             }
             self.art_inflight.insert(url.clone());
             let http = self.client.http().clone();
+            let sem = self.art_semaphore.clone();
             let hd_url = rytm_innertube::parsers::upgrade_thumbnail_url(&url);
-            let cache_path = {
+            let stem = {
                 use sha2::{Digest, Sha256};
                 let mut h = Sha256::new();
                 h.update(url.as_bytes());
                 let digest = hex::encode(h.finalize());
-                art_dir.join(format!("{}.img", &digest[..16]))
+                digest[..16].to_string()
             };
+            let cache_path = art_dir.join(format!("{stem}.img"));
+            let dir_for_task = art_dir.clone();
 
             tasks.push(Task::perform(
                 async move {
                     // 1. Check fast local disk artwork cache first (0ms network!)
-                    let mut data = std::fs::read(&cache_path).unwrap_or_default();
+                    let mut data = tokio::fs::read(&cache_path).await.unwrap_or_default();
                     if data.is_empty() {
+                        let _permit = sem.acquire_owned().await.ok();
                         // Prefer crisp w544-h544 for fast parallel card loading; fall back to hd/raw URL.
                         let fast_url = hd_url.replace("w1200-h1200", "w544-h544");
                         data = match http.get(&fast_url).send().await {
@@ -3841,8 +4088,19 @@ impl App {
                                 _ => Vec::new(),
                             };
                         }
-                        if !data.is_empty() {
-                            let _ = std::fs::write(&cache_path, &data);
+                        if !data.is_empty() && tokio::fs::create_dir_all(&dir_for_task).await.is_ok() {
+                            use std::sync::atomic::{AtomicU64, Ordering};
+                            static ART_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+                            let seq = ART_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                            let tmp_path = dir_for_task.join(format!(
+                                "{stem}_{}_{seq}.part",
+                                std::process::id()
+                            ));
+                            if tokio::fs::write(&tmp_path, &data).await.is_ok() {
+                                if tokio::fs::rename(&tmp_path, &cache_path).await.is_err() {
+                                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                                }
+                            }
                         }
                     }
 
@@ -3965,7 +4223,6 @@ impl App {
             return Task::none();
         };
         let key = (track.video_id.clone(), active_idx);
-        let was_reset = self.last_scrolled_lyric_key.is_none();
         if self.last_scrolled_lyric_key.as_ref() == Some(&key) {
             return Task::none();
         }
@@ -3974,7 +4231,6 @@ impl App {
 
         let target_y = self.estimate_lyric_center_y(lyrics, active_idx, full_lyrics);
         let immediate = !self.settings.animations_enabled;
-        let _ = was_reset;
         self.anim.set_lyrics_target_for_line(
             Some(active_idx),
             target_y,
@@ -4000,59 +4256,28 @@ impl App {
         }
     }
 
-    fn find_track_anywhere(&self, video_id: &str) -> Option<Track> {
-        if let Some(t) = &self.queue.current {
-            if t.video_id == video_id {
-                return Some(t.clone());
-            }
-        }
-        if let Some(pl) = &self.active_playlist {
-            if let Some(t) = pl.tracks.iter().find(|t| t.video_id == video_id) {
-                return Some(t.clone());
-            }
-        }
-        for s in &self.home_feed.sections {
-            if let Some(t) = s.tracks.iter().find(|t| t.video_id == video_id) {
-                return Some(t.clone());
-            }
-        }
-        if let Some(sr) = &self.search_results {
-            if let Some(t) = sr
-                .songs
-                .iter()
-                .chain(sr.videos.iter())
-                .find(|t| t.video_id == video_id)
-            {
-                return Some(t.clone());
-            }
-        }
-        self.queue
-            .priority_queue
-            .iter()
-            .chain(self.queue.context_queue.iter())
-            .chain(self.play_history.iter())
-            .find(|t| t.video_id == video_id)
-            .cloned()
-    }
-
     // ---- Async Fetch Task Builders ----
 
-    fn fetch_home_task(client: InnertubeClient, params: Option<String>) -> Task<Message> {
+    fn fetch_home_task(client: InnertubeClient, params: Option<String>, seq: u64) -> Task<Message> {
         Task::perform(
             async move {
-                client
+                let result = client
                     .get_home(params.as_deref())
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string());
+                Message::HomeLoaded { seq, result }
             },
-            Message::HomeLoaded,
+            |m| m,
         )
     }
 
-    fn fetch_explore_task(client: InnertubeClient) -> Task<Message> {
+    fn fetch_explore_task(client: InnertubeClient, seq: u64) -> Task<Message> {
         Task::perform(
-            async move { client.get_explore().await.map_err(|e| e.to_string()) },
-            Message::ExploreLoaded,
+            async move {
+                let result = client.get_explore().await.map_err(|e| e.to_string());
+                Message::ExploreLoaded { seq, result }
+            },
+            |m| m,
         )
     }
 
@@ -4081,6 +4306,62 @@ impl App {
             Message::LikedSongsLoaded,
         )
     }
+}
+
+fn cache_insert_fifo<V>(
+    map: &mut HashMap<String, V>,
+    order: &mut VecDeque<String>,
+    key: String,
+    value: V,
+    cap: usize,
+) {
+    if map.contains_key(&key) {
+        map.insert(key, value);
+        return;
+    }
+    while map.len() >= cap {
+        if let Some(old_key) = order.pop_front() {
+            map.remove(&old_key);
+        } else {
+            break;
+        }
+    }
+    order.push_back(key.clone());
+    map.insert(key, value);
+}
+
+fn sweep_stale_temp_files(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() {
+            let is_temp = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("part") || e.eq_ignore_ascii_case("stage"));
+            if is_temp && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    if removed > 0 {
+        info!("Swept {removed} stale temp file(s) from {}", dir.display());
+    }
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    let has_http_scheme = url.starts_with("https://") || url.starts_with("http://");
+    has_http_scheme
+        && !url.chars().any(|c| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '&' | '|' | ';' | '>' | '<' | '^' | '"' | '\'' | '`' | '\r' | '\n' | '%' | '!'
+                )
+        })
 }
 
 fn collect_feed_thumbs(feed: &HomeFeed) -> Vec<String> {

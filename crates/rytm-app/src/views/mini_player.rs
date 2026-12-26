@@ -393,25 +393,24 @@ pub fn view<'a>(app: &'a App, mini_id: window::Id) -> Element<'a, Message> {
             ..Default::default()
         });
 
-    let body: Element<'a, Message> = if let Some(h) = blurred_handle {
-        stack![
-            image(h)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .content_fit(ContentFit::Cover),
-            mesh,
-            scrim,
-            foreground,
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    let bg_layer: Element<'a, Message> = if let Some(h) = blurred_handle {
+        image(h)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover)
+            .into()
     } else {
-        stack![mesh, foreground]
+        container(space::horizontal())
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
     };
+
+    // Constant 4-slot stack so blurred art arrival never remounts foreground & always keeps scrim.
+    let body: Element<'a, Message> = stack![bg_layer, mesh, scrim, foreground]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
 
     container(body)
         .width(Length::Fill)

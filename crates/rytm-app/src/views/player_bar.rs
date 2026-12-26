@@ -241,7 +241,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     // ---- RIGHT (FillPortion(1) — symmetric with LEFT!) ----
     let mut right_row = row![space::horizontal()]
-        .spacing(2)
+        .spacing(1)
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
@@ -253,10 +253,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 s.song
             };
             right_row = right_row.push(
-                button(text(label).size(11).font(theme::font_medium()).color(TEXT_PRIMARY))
+                button(text(label).size(10.5).font(theme::font_medium()).color(TEXT_PRIMARY))
                     .on_press(Message::SwitchSongVideoVariant)
                     .style(theme::pill_button_style(false, pal.accent))
-                    .padding([4, 10]),
+                    .padding([3, 7]),
             );
         }
     }
@@ -350,7 +350,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 )
                 .view(),
             )
-            .width(Length::Fixed(64.0)),
+            .width(Length::Fixed(52.0)),
         );
 
     if app.settings.show_btn_mini {
@@ -383,9 +383,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let bar_row = container(
         row![left, center, right]
-            .spacing(10)
+            .spacing(6)
             .align_y(Alignment::Center)
-            .padding([8, 16]),
+            .padding([8, 12]),
     )
     .width(Length::Fill)
     .height(Length::Fixed(78.0));
@@ -458,8 +458,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
 fn icon_ctrl<'a>(svg_el: iced::widget::Svg<'a, iced::Theme>, msg: Message) -> Element<'a, Message> {
     button(
         container(svg_el)
-            .width(27)
-            .height(27)
+            .width(24)
+            .height(24)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
     )

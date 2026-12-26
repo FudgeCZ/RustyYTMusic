@@ -151,6 +151,43 @@ pub fn view<'a>(app: &'a App, feed: &'a HomeFeed, loading: bool) -> Element<'a, 
             )
             .padding([20, 4]),
         );
+    } else if !loading && feed.sections.is_empty() && feed.mood_buttons.is_empty() {
+        body = body.push(
+            container(
+                column![
+                    icons::disc(26.0, TEXT_MUTED),
+                    text(if is_cs {
+                        "Nepodařilo se načíst sekci Prozkoumat"
+                    } else {
+                        "Couldn't load Explore"
+                    })
+                    .size(15.5)
+                    .font(theme::font_semibold())
+                    .color(TEXT_PRIMARY),
+                    text(if is_cs {
+                        "Zkontrolujte připojení k internetu a zkuste to znovu."
+                    } else {
+                        "Check your internet connection and try again."
+                    })
+                    .size(12.5)
+                    .color(TEXT_SECONDARY),
+                    button(
+                        text(if is_cs { "Zkusit znovu" } else { "Retry" })
+                            .size(12.5)
+                            .font(theme::font_semibold()),
+                    )
+                    .on_press(Message::ExploreReset)
+                    .style(theme::pill_button_style(true, pal.m3.primary))
+                    .padding([7, 18]),
+                ]
+                .spacing(10)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([36, 20])
+            .align_x(Alignment::Center)
+            .style(theme::card_style_default),
+        );
     }
 
     // ---- Featured Spotlight Banner (#1 New Release / Top Card) ----
@@ -461,32 +498,35 @@ fn category_card<'a>(
     button(
         row![
             container(icon_el)
-                .width(42)
-                .height(42)
+                .width(34)
+                .height(34)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .style(move |_| container::Style {
                     background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.16))),
                     border: Border {
-                        radius: Radius::from(12.0),
+                        radius: Radius::from(10.0),
                         ..Default::default()
                     },
                     ..Default::default()
                 }),
             column![
                 text(title)
-                    .size(14.5)
+                    .size(13.5)
                     .font(theme::font_bold())
+                    .wrapping(text::Wrapping::None)
                     .color(Color::WHITE),
                 text(subtitle)
-                    .size(11.0)
+                    .size(10.5)
+                    .wrapping(text::Wrapping::None)
                     .color(Color::from_rgba(1.0, 1.0, 1.0, 0.78)),
             ]
-            .spacing(2),
-            space::horizontal(),
-            icons::chevron_right(15.0, Color::from_rgba(1.0, 1.0, 1.0, 0.75)),
+            .spacing(1)
+            .clip(true)
+            .width(Length::Fill),
+            icons::chevron_right(13.0, Color::from_rgba(1.0, 1.0, 1.0, 0.72)),
         ]
-        .spacing(12)
+        .spacing(8)
         .align_y(Alignment::Center)
         .width(Length::Fill),
     )
@@ -496,7 +536,8 @@ fn category_card<'a>(
         title: title.to_string(),
     })
     .width(Length::FillPortion(1))
-    .padding([12, 14])
+    .padding([10, 10])
+    .clip(true)
     .style(move |_, status| {
         let hovered = matches!(status, button::Status::Hovered);
         let boost = if hovered { 0.86 } else { 0.70 };
@@ -543,13 +584,14 @@ fn mood_stripe_tile<'a>(mb: &'a MoodButton) -> Element<'a, Message> {
                     ..Default::default()
                 }),
             container(
-                text(theme::truncate_ellipsis(&mb.title, 20))
-                    .size(13)
+                text(theme::truncate_ellipsis(&mb.title, 16))
+                    .size(12.5)
                     .font(theme::font_semibold())
                     .wrapping(text::Wrapping::None)
                     .color(TEXT_PRIMARY),
             )
-            .padding([0, 12])
+            .padding([0, 9])
+            .clip(true)
             .align_y(Alignment::Center)
             .height(Length::Fill)
             .width(Length::Fill),

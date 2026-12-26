@@ -373,14 +373,28 @@ pub fn parse_two_row_card(item: &Value) -> Option<MediaCard> {
     None
 }
 
+fn has_logged_in_flag(node: &Value) -> bool {
+    match node {
+        Value::Object(map) => {
+            if map.get("key").and_then(|v| v.as_str()) == Some("logged_in")
+                && map.get("value").and_then(|v| v.as_str()) == Some("1")
+            {
+                return true;
+            }
+            map.values().any(has_logged_in_flag)
+        }
+        Value::Array(arr) => arr.iter().any(has_logged_in_flag),
+        _ => false,
+    }
+}
+
 pub fn parse_account_info(doc: &Value) -> AccountInfo {
     let mut headers = Vec::new();
     walk_key(doc, "activeAccountHeaderRenderer", &mut headers);
     let Some(hdr) = headers.first() else {
         // Only treat as signed_in when Google explicitly confirms logged_in=1
-        let confirmed_logged_in = doc.to_string().contains("\"logged_in\",\"value\":\"1\"");
         return AccountInfo {
-            signed_in: confirmed_logged_in,
+            signed_in: has_logged_in_flag(doc),
             ..Default::default()
         };
     };
@@ -896,9 +910,20 @@ pub fn parse_artist(doc: &Value, browse_id: &str) -> ArtistDetail {
                             singles.push(card);
                         } else if heading.contains("album") {
                             albums.push(card);
-                        } else if heading.contains("fan") || heading.contains("similar") || card.kind == MediaCardKind::Artist {
+                        } else if heading.contains("fan")
+                            || heading.contains("similar")
+                            || card.kind == MediaCardKind::Artist
+                        {
                             related_artists.push(card);
-                        } else {
+                        } else if heading.contains("video")
+                            || heading.contains("featured")
+                            || heading.contains("playlist")
+                            || card.kind == MediaCardKind::Video
+                            || card.kind == MediaCardKind::Song
+                            || card.kind == MediaCardKind::Playlist
+                        {
+                            // Skip non-album carousels ("Videos", "Featured on", etc.)
+                        } else if card.kind == MediaCardKind::Album {
                             albums.push(card);
                         }
                     }
@@ -953,7 +978,47 @@ pub fn parse_up_next(doc: &Value, current_video_id: &str) -> (Vec<Track>, Option
     let mut tracks = Vec::new();
     let mut counterpart_for_current = None;
 
-    // 1. Check wrapped items first (they carry Song <-> Video counterparts!)
+    // Iterate playlistPanelRenderer.contents[] directly so counterpart OMV entries inside
+    // playlistPanelVideoWrapperRenderer.counterpart[] never leak into the queue.
+    let mut panel_renderers = Vec::new();
+    walk_key(doc, "playlistPanelRenderer", &mut panel_renderers);
+    if !panel_renderers.is_empty() {
+        for panel in panel_renderers {
+            let Some(contents) = panel.get("contents").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for entry in contents {
+                if let Some(w) = entry.get("playlistPanelVideoWrapperRenderer") {
+                    let primary = w.pointer("/primaryRenderer/playlistPanelVideoRenderer");
+                    let counter_vid = w
+                        .pointer("/counterpart/0/counterpartRenderer/playlistPanelVideoRenderer/videoId")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
+                    if let Some(p) = primary {
+                        if let Some(mut t) = parse_panel_video_renderer(p) {
+                            t.counterpart_video_id = counter_vid.clone();
+                            if t.video_id == current_video_id {
+                                counterpart_for_current = counter_vid;
+                            } else if !tracks.iter().any(|existing: &Track| existing.video_id == t.video_id) {
+                                tracks.push(t);
+                            }
+                        }
+                    }
+                } else if let Some(p) = entry.get("playlistPanelVideoRenderer") {
+                    if let Some(t) = parse_panel_video_renderer(p) {
+                        if t.video_id != current_video_id
+                            && !tracks.iter().any(|existing: &Track| existing.video_id == t.video_id)
+                        {
+                            tracks.push(t);
+                        }
+                    }
+                }
+            }
+        }
+        return (tracks, counterpart_for_current);
+    }
+
+    // Fallback for minimal/mock payloads lacking playlistPanelRenderer wrapper
     let mut wrappers = Vec::new();
     walk_key(doc, "playlistPanelVideoWrapperRenderer", &mut wrappers);
     for w in wrappers {
@@ -967,22 +1032,9 @@ pub fn parse_up_next(doc: &Value, current_video_id: &str) -> (Vec<Track>, Option
                 t.counterpart_video_id = counter_vid.clone();
                 if t.video_id == current_video_id {
                     counterpart_for_current = counter_vid;
-                } else {
+                } else if !tracks.iter().any(|existing| existing.video_id == t.video_id) {
                     tracks.push(t);
                 }
-            }
-        }
-    }
-
-    // 2. Plain playlistPanelVideoRenderer items not already captured
-    let mut panels = Vec::new();
-    walk_key(doc, "playlistPanelVideoRenderer", &mut panels);
-    for p in panels {
-        if let Some(t) = parse_panel_video_renderer(p) {
-            if t.video_id != current_video_id
-                && !tracks.iter().any(|existing| existing.video_id == t.video_id)
-            {
-                tracks.push(t);
             }
         }
     }
@@ -1272,5 +1324,85 @@ mod tests {
         let parsed_v = parse_two_row_card(&video_card).unwrap();
         assert_eq!(parsed_v.kind, MediaCardKind::Video);
         assert_eq!(parsed_v.id, "vid_omv_888");
+    }
+
+    #[test]
+    fn parse_up_next_excludes_counterpart_videos() {
+        let doc = serde_json::json!({
+            "playlistPanelRenderer": {
+                "contents": [
+                    {
+                        "playlistPanelVideoWrapperRenderer": {
+                            "primaryRenderer": {
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "cur_song",
+                                    "title": { "runs": [{ "text": "Current Song" }] },
+                                    "lengthText": { "runs": [{ "text": "3:10" }] }
+                                }
+                            },
+                            "counterpart": [{
+                                "counterpartRenderer": {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "cur_omv",
+                                        "title": { "runs": [{ "text": "Current Song (Video)" }] },
+                                        "lengthText": { "runs": [{ "text": "3:15" }] }
+                                    }
+                                }
+                            }]
+                        }
+                    },
+                    {
+                        "playlistPanelVideoWrapperRenderer": {
+                            "primaryRenderer": {
+                                "playlistPanelVideoRenderer": {
+                                    "videoId": "next_song",
+                                    "title": { "runs": [{ "text": "Next Song" }] },
+                                    "lengthText": { "runs": [{ "text": "2:45" }] }
+                                }
+                            },
+                            "counterpart": [{
+                                "counterpartRenderer": {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "next_omv",
+                                        "title": { "runs": [{ "text": "Next Song (Video)" }] },
+                                        "lengthText": { "runs": [{ "text": "2:50" }] }
+                                    }
+                                }
+                            }]
+                        }
+                    },
+                    {
+                        "playlistPanelVideoRenderer": {
+                            "videoId": "plain_next",
+                            "title": { "runs": [{ "text": "Plain Next" }] },
+                            "lengthText": { "runs": [{ "text": "4:00" }] }
+                        }
+                    }
+                ]
+            }
+        });
+
+        let (tracks, counterpart) = parse_up_next(&doc, "cur_song");
+        assert_eq!(counterpart.as_deref(), Some("cur_omv"));
+        let ids: Vec<&str> = tracks.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["next_song", "plain_next"]);
+        assert_eq!(tracks[0].counterpart_video_id.as_deref(), Some("next_omv"));
+    }
+
+    #[test]
+    fn parse_account_info_checks_structured_logged_in_flag() {
+        let doc = serde_json::json!({
+            "serviceTrackingParams": [{
+                "params": [{ "key": "logged_in", "value": "1" }]
+            }]
+        });
+        assert!(parse_account_info(&doc).signed_in);
+
+        let anon = serde_json::json!({
+            "serviceTrackingParams": [{
+                "params": [{ "key": "logged_in", "value": "0" }]
+            }]
+        });
+        assert!(!parse_account_info(&anon).signed_in);
     }
 }

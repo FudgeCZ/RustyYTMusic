@@ -58,6 +58,13 @@ impl StreamResolver {
         }
     }
 
+    fn cache_insert(&self, cache_key: (String, u8), stream: ResolvedStream) {
+        if let Ok(mut guard) = self.url_cache.lock() {
+            guard.retain(|_, (_, ts)| ts.elapsed() < STREAM_CACHE_TTL);
+            guard.insert(cache_key, (stream, Instant::now()));
+        }
+    }
+
     /// Resolves directly via `yt-dlp` when available (used on mid-song 403/1MB-cutoff reconnects
     /// so playback resumes cleanly instead of hitting the same Innertube client cutoff twice).
     pub async fn resolve_prefer_yt_dlp(
@@ -70,9 +77,7 @@ impl StreamResolver {
             match self.resolve_via_yt_dlp(video_id, quality).await {
                 Ok(stream) => {
                     let cache_key = (video_id.to_string(), Self::quality_key(quality));
-                    if let Ok(mut guard) = self.url_cache.lock() {
-                        guard.insert(cache_key, (stream.clone(), Instant::now()));
-                    }
+                    self.cache_insert(cache_key, stream.clone());
                     info!(
                         "Resolved reconnect stream for {video_id} via yt-dlp ({} bps)",
                         stream.bitrate
@@ -144,9 +149,7 @@ impl StreamResolver {
                         "Resolved verified audio for {video_id} via {} ({} bps, {}) [parallel race]",
                         stream.source_client, stream.bitrate, stream.mime_type
                     );
-                    if let Ok(mut guard) = self.url_cache.lock() {
-                        guard.insert(cache_key, (stream.clone(), Instant::now()));
-                    }
+                    self.cache_insert(cache_key, stream.clone());
                     return Ok(stream);
                 }
                 Ok(Err(e)) => {
@@ -171,9 +174,7 @@ impl StreamResolver {
                             "Resolved verified audio for {video_id} via {} ({} bps, {})",
                             stream.source_client, stream.bitrate, stream.mime_type
                         );
-                        if let Ok(mut guard) = self.url_cache.lock() {
-                            guard.insert(cache_key, (stream.clone(), Instant::now()));
-                        }
+                        self.cache_insert(cache_key, stream.clone());
                         return Ok(stream);
                     }
                     last_err = Some(anyhow::anyhow!(
@@ -190,9 +191,7 @@ impl StreamResolver {
         if self.allow_yt_dlp {
             info!("Falling back to yt-dlp for {video_id}");
             let stream = self.resolve_via_yt_dlp(video_id, quality).await?;
-            if let Ok(mut guard) = self.url_cache.lock() {
-                guard.insert(cache_key, (stream.clone(), Instant::now()));
-            }
+            self.cache_insert(cache_key, stream.clone());
             return Ok(stream);
         }
 
@@ -356,19 +355,23 @@ impl StreamResolver {
         if self.allow_yt_dlp {
             if let Ok(bin) = self.ensure_yt_dlp().await {
                 let page_url = format!("https://music.youtube.com/watch?v={video_id}");
-                let output = tokio::process::Command::new(&bin)
-                    .args([
-                        "-f",
-                        "bestvideo[ext=mp4][height<=480]/best[ext=mp4][height<=480]/best[ext=mp4]",
-                        "-g",
-                        "--no-playlist",
-                        "--no-warnings",
-                        &page_url,
-                    ])
-                    .creation_flags(0x0800_0000)
-                    .output()
-                    .await;
-                if let Ok(out) = output {
+                let output = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    tokio::process::Command::new(&bin)
+                        .args([
+                            "-f",
+                            "bestvideo[ext=mp4][height<=480]/best[ext=mp4][height<=480]/best[ext=mp4]",
+                            "-g",
+                            "--no-playlist",
+                            "--no-warnings",
+                            &page_url,
+                        ])
+                        .creation_flags(0x0800_0000)
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+                if let Ok(Ok(out)) = output {
                     if out.status.success() {
                         let first_line = String::from_utf8_lossy(&out.stdout)
                             .lines()
@@ -380,6 +383,8 @@ impl StreamResolver {
                             return Ok(url);
                         }
                     }
+                } else if output.is_err() {
+                    warn!("yt-dlp video URL resolve timed out for {video_id}");
                 }
             }
         }
@@ -445,12 +450,17 @@ impl StreamResolver {
         };
         let url = format!("https://music.youtube.com/watch?v={video_id}");
 
-        let output = tokio::process::Command::new(&bin)
-            .args(["-f", fmt, "-j", "--no-playlist", "--no-warnings", &url])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW on Windows
-            .output()
-            .await
-            .context("Failed to spawn yt-dlp")?;
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::process::Command::new(&bin)
+                .args(["-f", fmt, "-j", "--no-playlist", "--no-warnings", &url])
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW on Windows
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("yt-dlp timed out after 30s"))?
+        .context("Failed to spawn yt-dlp")?;
 
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
@@ -473,7 +483,10 @@ impl StreamResolver {
             .and_then(|v| v.as_f64())
             .map(|s| (s * 1000.0) as u64)
             .unwrap_or(0);
-        let content_length = json.get("filesize").and_then(|v| v.as_u64());
+        let content_length = json
+            .get("filesize")
+            .and_then(|v| v.as_u64())
+            .or_else(|| json.get("filesize_approx").and_then(|v| v.as_u64()));
 
         let user_agent = json
             .pointer("/http_headers/User-Agent")
@@ -498,12 +511,15 @@ impl StreamResolver {
             return Ok(self.yt_dlp_path.clone());
         }
         // Check PATH first
-        if let Ok(status) = tokio::process::Command::new("yt-dlp")
-            .arg("--version")
-            .creation_flags(0x0800_0000)
-            .kill_on_drop(true)
-            .status()
-            .await
+        if let Ok(Ok(status)) = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new("yt-dlp")
+                .arg("--version")
+                .creation_flags(0x0800_0000)
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
         {
             if status.success() {
                 return Ok(PathBuf::from("yt-dlp"));
@@ -528,8 +544,14 @@ impl StreamResolver {
             .bytes()
             .await?;
         let tmp = self.yt_dlp_path.with_extension("tmp");
-        tokio::fs::write(&tmp, &bytes).await?;
-        tokio::fs::rename(&tmp, &self.yt_dlp_path).await?;
+        if let Err(e) = tokio::fs::write(&tmp, &bytes).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
+        if let Err(e) = tokio::fs::rename(&tmp, &self.yt_dlp_path).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(e.into());
+        }
         Ok(self.yt_dlp_path.clone())
     }
 

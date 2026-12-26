@@ -18,20 +18,28 @@ pub fn is_window_actually_visible(hwnd_raw: isize) -> bool {
 
 /// Enables or disables automatic launch at Windows sign-in via HKCU Run registry key.
 pub fn set_start_with_windows(enabled: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let key_path = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let value_name = "RustyYTMusic";
-    if enabled {
+    let res = if enabled {
         let cmd = format!("\"{}\"", exe.display());
-        let _ = std::process::Command::new("reg")
+        std::process::Command::new("reg")
             .args(["add", key_path, "/v", value_name, "/t", "REG_SZ", "/d", &cmd, "/f"])
-            .status();
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
     } else {
-        let _ = std::process::Command::new("reg")
+        std::process::Command::new("reg")
             .args(["delete", key_path, "/v", value_name, "/f"])
-            .status();
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+    };
+    if let Err(e) = res {
+        tracing::warn!("Failed to update startup registry key: {e}");
     }
 }
 

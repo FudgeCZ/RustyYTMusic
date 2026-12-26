@@ -139,8 +139,11 @@ impl<Message> canvas::Program<Message> for SpectrumStrip {
         let w = bounds.width;
         let h = bounds.height;
         let count = self.bar_count.max(8);
-        let gap = if count > 32 { 3.0 } else { 4.5 };
-        let bar_w = ((w - gap * (count as f32 - 1.0)) / count as f32).max(2.0);
+        let base_gap: f32 = if count > 32 { 3.0 } else { 4.5 };
+        let gaps = (count - 1).max(1) as f32;
+        let max_gap = ((w - count as f32 * 1.5) / gaps).max(0.5);
+        let gap = base_gap.min(max_gap);
+        let bar_w = ((w - gap * gaps) / count as f32).clamp(1.0, 24.0);
 
         match self.style {
             VisualizerStyle::GlowWave => {
@@ -226,7 +229,7 @@ impl<Message> canvas::Program<Message> for SpectrumStrip {
                     let level = (sample_band(&self.bands, i, count) * self.sensitivity).clamp(0.0, 1.0);
                     let peak = (sample_band(&self.peaks, i, count) * self.sensitivity).clamp(0.0, 1.0);
                     let x = i as f32 * (bar_w + gap);
-                    let lit = ((level * max_blocks as f32).round() as usize).max(if self.playing { 1 } else { 1 });
+                    let lit = ((level * max_blocks as f32).round() as usize).max(1);
                     for b in 0..lit.min(max_blocks) {
                         let y = h - (b as f32 + 1.0) * block_h - b as f32 * block_gap;
                         let frac = b as f32 / max_blocks.max(1) as f32;

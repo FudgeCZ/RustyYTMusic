@@ -81,27 +81,41 @@ pub fn view(app: &App) -> Element<'_, Message> {
         (LibraryTab::Offline, "Offline"),
         (LibraryTab::LocalPlaylists, "Local"),
     ];
-    let mut tab_row = row![].spacing(8).align_y(Alignment::Center);
+    let mut tabs_inner = row![].spacing(6).align_y(Alignment::Center);
     for (t, label) in tabs {
-        tab_row = tab_row.push(
-            button(text(label).size(12).font(theme::font_medium()))
+        tabs_inner = tabs_inner.push(
+            button(text(label).size(12).font(theme::font_medium()).wrapping(text::Wrapping::None))
                 .on_press(Message::SelectLibraryTab(t))
                 .style(theme::white_chip_style(app.library_tab == t))
-                .padding([6, 15]),
+                .padding([6, 13]),
         );
     }
 
     let show_layout_toggle = matches!(app.library_tab, LibraryTab::Playlists | LibraryTab::LocalPlaylists);
-    tab_row = tab_row.push(space::horizontal());
+    let mut tab_row = row![
+        container(
+            crate::widgets::smooth_h(
+                scrollable(tabs_inner)
+                    .style(theme::subtle_scrollable_style)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(0).scroller_width(0),
+                    )),
+            ),
+        )
+        .width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
     // Keep `text_input` BEFORE the conditional layout toggle so tab switches never shift
     // its child index and drop focus!
     tab_row = tab_row.push(
         text_input("Filter library...", &app.library_filter)
             .on_input(Message::LibraryFilterChanged)
             .style(theme::search_input_style)
-            .padding([7, 14])
+            .padding([7, 12])
             .size(12)
-            .width(Length::Fixed(185.0)),
+            .width(Length::Fixed(150.0)),
     );
     if show_layout_toggle {
         tab_row = tab_row.push(
@@ -398,7 +412,8 @@ fn playlist_cover<'a>(app: &'a App, pl: &'a PlaylistSummary, size: f32, r: f32) 
 
 fn playlist_grid<'a>(app: &'a App, matching: &[&'a PlaylistSummary]) -> Element<'a, Message> {
     let pal = app.palette();
-    let cols = 4usize;
+    let cols = 3usize;
+    let art_sz = 132.0_f32;
     let mut grid = column![].spacing(14);
     for chunk in matching.chunks(cols) {
         let mut r = row![].spacing(14).width(Length::Fill);
@@ -424,7 +439,7 @@ fn playlist_grid<'a>(app: &'a App, matching: &[&'a PlaylistSummary]) -> Element<
             };
             let pinned = app.pinned_playlists.iter().any(|p| p.id == pl.id);
             let art = stack![
-                playlist_cover(app, pl, 152.0, pal.art_radius.max(8.0)),
+                playlist_cover(app, pl, art_sz, pal.art_radius.max(8.0)),
                 container(
                     container(icons::play(13.0, icon_fg))
                         .width(34)
@@ -441,14 +456,14 @@ fn playlist_grid<'a>(app: &'a App, matching: &[&'a PlaylistSummary]) -> Element<
                             ..Default::default()
                         }),
                 )
-                .width(152.0)
-                .height(152.0)
+                .width(art_sz)
+                .height(art_sz)
                 .padding(8)
                 .align_x(Alignment::End)
                 .align_y(Alignment::End),
             ]
-            .width(152.0)
-            .height(152.0);
+            .width(art_sz)
+            .height(art_sz);
 
             let card = button(
                 column![
@@ -475,7 +490,7 @@ fn playlist_grid<'a>(app: &'a App, matching: &[&'a PlaylistSummary]) -> Element<
                         },
                     ]
                     .align_y(Alignment::Center)
-                    .width(Length::Fixed(152.0)),
+                    .width(Length::Fixed(art_sz)),
                 ]
                 .spacing(9)
                 .align_x(Alignment::Center),

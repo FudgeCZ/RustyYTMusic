@@ -32,11 +32,13 @@ impl LyricsFetcher {
         track: &Track,
         priority: LyricsProviderPriority,
     ) -> Result<Option<LyricsData>> {
+        let mut unsynced_lrclib: Option<LyricsData> = None;
         if priority == LyricsProviderPriority::LrcLibFirst {
             if let Ok(Some(lrclib)) = self.fetch_lrclib(track).await {
                 if lrclib.is_synced {
                     return Ok(Some(lrclib));
                 }
+                unsynced_lrclib = Some(lrclib);
             }
         }
 
@@ -79,18 +81,22 @@ impl LyricsFetcher {
             }
         }
 
-        // Path 3: LRCLIB fallback (great synced LRC coverage, zero auth)
-        if let Ok(Some(lrclib)) = self.fetch_lrclib(track).await {
-            if lrclib.is_synced {
-                return Ok(Some(lrclib));
-            }
-            if unsynced_ytm.is_none() {
-                return Ok(Some(lrclib));
+        // Path 3: LRCLIB fallback (skip re-fetching if LrcLibFirst already queried it)
+        if priority != LyricsProviderPriority::LrcLibFirst {
+            if let Ok(Some(lrclib)) = self.fetch_lrclib(track).await {
+                if lrclib.is_synced {
+                    return Ok(Some(lrclib));
+                }
+                unsynced_lrclib = Some(lrclib);
             }
         }
 
-        // Path 4: Return unsynced YouTube Music lyrics if found earlier
-        Ok(unsynced_ytm)
+        // Path 4: Return best unsynced lyrics found earlier
+        if priority == LyricsProviderPriority::LrcLibFirst {
+            Ok(unsynced_lrclib.or(unsynced_ytm))
+        } else {
+            Ok(unsynced_ytm.or(unsynced_lrclib))
+        }
     }
 
     async fn fetch_ytm_by_video_id(&self, video_id: &str) -> Result<Option<LyricsData>> {
@@ -139,7 +145,7 @@ impl LyricsFetcher {
             .client
             .http()
             .get("https://lrclib.net/api/get")
-            .header("User-Agent", "RustyYTMusic/0.1 (Windows native client)")
+            .header("User-Agent", "RustyYTMusic/0.6 (Windows native client)")
             .query(&[
                 ("artist_name", artist_full.as_str()),
                 ("track_name", track.title.as_str()),
@@ -179,7 +185,7 @@ impl LyricsFetcher {
                 .client
                 .http()
                 .get("https://lrclib.net/api/search")
-                .header("User-Agent", "RustyYTMusic/0.1 (Windows native client)")
+                .header("User-Agent", "RustyYTMusic/0.6 (Windows native client)")
                 .query(&[
                     ("artist_name", cand.as_str()),
                     ("track_name", track.title.as_str()),
@@ -346,7 +352,8 @@ impl LrcLibEntry {
     }
 }
 
-/// Parses standard LRC `[mm:ss.xx] line` timestamps into sorted `LyricLine`s.
+/// Parses standard LRC `[mm:ss.xx] line` timestamps into sorted `LyricLine`s,
+/// stripping inline enhanced-LRC word tags (`<mm:ss.xx>`).
 pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     for raw in lrc.lines() {
@@ -362,7 +369,8 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
             }
             rest = &rest[close + 1..];
         }
-        let text = rest.trim();
+        let cleaned = strip_inline_lrc_tags(rest);
+        let text = cleaned.trim();
         if text.is_empty() || timestamps.is_empty() {
             continue;
         }
@@ -376,16 +384,41 @@ pub fn parse_lrc(lrc: &str) -> Vec<LyricLine> {
     }
     lines.sort_by_key(|l| l.start_ms);
     for i in 0..lines.len().saturating_sub(1) {
-        lines[i].end_ms = lines[i + 1].start_ms;
+        if lines[i + 1].start_ms > lines[i].start_ms {
+            lines[i].end_ms = lines[i + 1].start_ms;
+        }
     }
     lines
+}
+
+fn strip_inline_lrc_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('>') {
+            let tag = &after_open[..close];
+            if parse_lrc_timestamp(tag).is_some() {
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     let (m_str, s_str) = tag.split_once(':')?;
     let mins: u64 = m_str.trim().parse().ok()?;
     let secs_f: f64 = s_str.trim().parse().ok()?;
-    Some(mins * 60_000 + (secs_f * 1000.0).round() as u64)
+    if !secs_f.is_finite() || secs_f < 0.0 {
+        return None;
+    }
+    Some(mins.saturating_mul(60_000).saturating_add((secs_f * 1000.0).round() as u64))
 }
 
 #[cfg(test)]
@@ -435,5 +468,25 @@ mod tests {
         assert_eq!(lines[0].start_ms, 12_500);
         assert_eq!(lines[0].end_ms, 16_000);
         assert_eq!(lines[1].text, "Next line");
+    }
+
+    #[test]
+    fn parses_enhanced_lrc_and_rejects_invalid_timestamps() {
+        let lrc = "\
+            [00:-1.00] Negative rejected\n\
+            [00:NaN] NaN rejected\n\
+            [00:inf] Inf rejected\n\
+            [01:02.30] <01:02.30>Hello <01:02.80>enhanced <01:03.20>world\n\
+            [01:02.30] Duplicate ts line\n\
+            [01:05.00] Keep <not:time> tag\n";
+        let lines = parse_lrc(lrc);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].start_ms, 62_300);
+        assert_eq!(lines[0].text, "Hello enhanced world");
+        // Duplicate timestamp must not collapse end_ms to start_ms
+        assert!(lines[0].end_ms > lines[0].start_ms);
+        assert_eq!(lines[1].start_ms, 62_300);
+        assert_eq!(lines[1].end_ms, 65_000);
+        assert_eq!(lines[2].text, "Keep <not:time> tag");
     }
 }

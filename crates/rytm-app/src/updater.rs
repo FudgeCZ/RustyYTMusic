@@ -1,7 +1,7 @@
-use rytm_core::AppPaths;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
 
 const RELEASES_API_URL: &str = "https://api.github.com/repos/FudgeCZ/RustyYTMusic/releases/latest";
@@ -35,21 +35,27 @@ pub enum AutoUpdateResult {
 }
 
 pub fn is_newer_version(latest: &str, current: &str) -> bool {
-    let parse = |s: &str| -> (u32, u32, u32) {
-        let mut parts = s.trim_start_matches('v').split('.').map(|p| {
-            p.chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u32>()
-                .unwrap_or(0)
-        });
-        (
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-            parts.next().unwrap_or(0),
-        )
+    let parse = |s: &str| -> Option<(u32, u32, u32)> {
+        let trimmed = s.trim().trim_start_matches('v');
+        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+        // Reject prerelease suffixes so tags like `0.6.1-rc.1` are never treated as stable releases.
+        if without_build.contains('-') {
+            return None;
+        }
+        let mut parts = without_build.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+        let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((major, minor, patch))
     };
-    parse(latest) > parse(current)
+    let Some(lat) = parse(latest) else {
+        return false;
+    };
+    let cur = parse(current).unwrap_or((0, 0, 0));
+    lat > cur
 }
 
 pub fn parse_sha256_text(raw: &str) -> Option<String> {
@@ -63,6 +69,13 @@ pub fn parse_sha256_text(raw: &str) -> Option<String> {
 }
 
 pub fn parse_release_candidate(doc: &serde_json::Value, current_version: &str) -> Option<ReleaseCandidate> {
+    if doc
+        .get("prerelease")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
     let tag = doc
         .get("tag_name")
         .and_then(|v| v.as_str())
@@ -88,10 +101,13 @@ pub fn parse_release_candidate(doc: &serde_json::Value, current_version: &str) -
             let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let lower = name.to_lowercase();
             let dl = a.get("browser_download_url").and_then(|v| v.as_str());
-            if lower.ends_with(".exe") && lower.contains("setup") {
+            if installer_url.is_none() && lower.ends_with(".exe") && lower.contains("setup") {
                 installer_url = dl.map(String::from);
                 installer_name = Some(name.to_string());
-            } else if lower.ends_with(".exe.sha256") && lower.contains("setup") {
+            } else if sha256_url.is_none()
+                && lower.ends_with(".exe.sha256")
+                && lower.contains("setup")
+            {
                 sha256_url = dl.map(String::from);
             }
         }
@@ -111,15 +127,14 @@ pub fn parse_release_candidate(doc: &serde_json::Value, current_version: &str) -
 /// if a companion `.sha256` asset is published.
 pub async fn check_and_download_update(paths_root: PathBuf) -> Result<AutoUpdateResult, String> {
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15))
         .user_agent(concat!("RustyYTMusic/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
 
-    let resp = http
-        .get(RELEASES_API_URL)
-        .send()
+    let resp = tokio::time::timeout(Duration::from_secs(30), http.get(RELEASES_API_URL).send())
         .await
+        .map_err(|_| "Update check timed out".to_string())?
         .map_err(|e| e.to_string())?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(AutoUpdateResult::UpToDate);
@@ -128,7 +143,10 @@ pub async fn check_and_download_update(paths_root: PathBuf) -> Result<AutoUpdate
         return Err(format!("GitHub returned HTTP {}", resp.status()));
     }
 
-    let doc: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let doc: serde_json::Value = tokio::time::timeout(Duration::from_secs(30), resp.json())
+        .await
+        .map_err(|_| "Update metadata read timed out".to_string())?
+        .map_err(|e| e.to_string())?;
     let Some(cand) = parse_release_candidate(&doc, env!("CARGO_PKG_VERSION")) else {
         return Ok(AutoUpdateResult::UpToDate);
     };
@@ -142,7 +160,9 @@ pub async fn check_and_download_update(paths_root: PathBuf) -> Result<AutoUpdate
     };
 
     let updates_dir = paths_root.join("updates");
-    std::fs::create_dir_all(&updates_dir).map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(&updates_dir)
+        .await
+        .map_err(|e| e.to_string())?;
     // Sanitize filename to a single segment so a malformed release can never traverse directories.
     let safe_name = Path::new(&file_name)
         .file_name()
@@ -151,66 +171,97 @@ pub async fn check_and_download_update(paths_root: PathBuf) -> Result<AutoUpdate
     let dest = updates_dir.join(safe_name);
 
     let expected_sha = if let Some(sha_url) = &cand.sha256_url {
-        match http.get(sha_url).send().await {
-            Ok(r) if r.status().is_success() => r
-                .text()
-                .await
-                .ok()
-                .and_then(|t| parse_sha256_text(&t)),
+        match tokio::time::timeout(Duration::from_secs(30), http.get(sha_url).send()).await {
+            Ok(Ok(r)) if r.status().is_success() => {
+                tokio::time::timeout(Duration::from_secs(30), r.text())
+                    .await
+                    .ok()
+                    .and_then(|res| res.ok())
+                    .and_then(|t| parse_sha256_text(&t))
+            }
             _ => None,
         }
     } else {
         None
     };
 
+    // Refuse auto-download / silent launch if no companion SHA-256 digest is available.
+    let Some(exp) = expected_sha else {
+        warn!(
+            "Update v{} has no published SHA-256 checksum; falling back to manual download page",
+            cand.version
+        );
+        return Ok(AutoUpdateResult::AvailableNoInstaller {
+            version: cand.version,
+            html_url: cand.html_url,
+        });
+    };
+
     // Reuse an already-downloaded verified installer if present.
-    if dest.exists() {
-        if let Some(exp) = &expected_sha {
-            if let Ok(existing_hash) = sha256_file(&dest) {
-                if existing_hash == *exp {
-                    info!("Reusing verified cached update installer {}", dest.display());
-                    return Ok(AutoUpdateResult::ReadyToInstall(ReadyUpdate {
-                        version: cand.version,
-                        html_url: cand.html_url,
-                        installer_path: dest,
-                        sha256_verified: true,
-                    }));
-                }
+    if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+        let dest_for_hash = dest.clone();
+        if let Ok(Ok(Ok(existing_hash))) =
+            tokio::task::spawn_blocking(move || sha256_file(&dest_for_hash)).await
+                .map(Ok::<_, std::convert::Infallible>)
+        {
+            if existing_hash == exp {
+                info!("Reusing verified cached update installer {}", dest.display());
+                return Ok(AutoUpdateResult::ReadyToInstall(ReadyUpdate {
+                    version: cand.version,
+                    html_url: cand.html_url,
+                    installer_path: dest,
+                    sha256_verified: true,
+                }));
             }
         }
     }
 
     info!("Downloading RustyYTMusic update v{} in background…", cand.version);
-    let bytes = http
-        .get(&dl_url)
-        .send()
+    let mut dl_resp = tokio::time::timeout(Duration::from_secs(15), http.get(&dl_url).send())
         .await
+        .map_err(|_| "Installer download timed out while connecting".to_string())?
         .map_err(|e| e.to_string())?
         .error_for_status()
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .await
         .map_err(|e| e.to_string())?;
 
+    let tmp_dest = dest.with_extension("exe.part");
+    let mut file = tokio::fs::File::create(&tmp_dest)
+        .await
+        .map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let actual_hex = hex::encode(hasher.finalize());
 
-    let mut sha256_verified = false;
-    if let Some(exp) = &expected_sha {
-        if actual_hex != *exp {
-            warn!("Downloaded update SHA-256 mismatch (expected {exp}, got {actual_hex})");
-            return Err("Downloaded update failed SHA-256 integrity check".into());
+    let download_res: Result<(), String> = async {
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(30), dl_resp.chunk())
+            .await
+            .map_err(|_| "Installer download stalled (no data for 30 seconds)".to_string())?
+            .map_err(|e| e.to_string())?
+        {
+            hasher.update(&chunk);
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
         }
-        sha256_verified = true;
+        file.flush().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    .await;
+    drop(file);
+    if let Err(e) = download_res {
+        let _ = tokio::fs::remove_file(&tmp_dest).await;
+        return Err(e);
     }
 
-    let tmp_dest = dest.with_extension("exe.part");
-    std::fs::write(&tmp_dest, &bytes).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&dest);
-    std::fs::rename(&tmp_dest, &dest).map_err(|e| e.to_string())?;
+    let actual_hex = hex::encode(hasher.finalize());
+    if actual_hex != exp {
+        let _ = tokio::fs::remove_file(&tmp_dest).await;
+        warn!("Downloaded update SHA-256 mismatch (expected {exp}, got {actual_hex})");
+        return Err("Downloaded update failed SHA-256 integrity check".into());
+    }
+
+    let _ = tokio::fs::remove_file(&dest).await;
+    tokio::fs::rename(&tmp_dest, &dest)
+        .await
+        .map_err(|e| e.to_string())?;
     info!(
-        "Update v{} ready at {} (sha256_verified={sha256_verified})",
+        "Update v{} ready at {} (sha256_verified=true)",
         cand.version,
         dest.display()
     );
@@ -219,21 +270,38 @@ pub async fn check_and_download_update(paths_root: PathBuf) -> Result<AutoUpdate
         version: cand.version,
         html_url: cand.html_url,
         installer_path: dest,
-        sha256_verified,
+        sha256_verified: true,
     }))
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let data = std::fs::read(path)?;
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    hasher.update(&data);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(hex::encode(hasher.finalize()))
 }
 
 /// Launches the downloaded Inno Setup installer cleanly in passive mode (modern progress bar,
 /// closes running instance, relaunches app automatically when done).
-pub fn launch_installer_and_restart(installer_path: &Path) -> std::io::Result<()> {
-    let _ = AppPaths::init();
+/// Refuses silent launch unless `sha256_verified` is `true`.
+pub fn launch_installer_and_restart(
+    installer_path: &Path,
+    sha256_verified: bool,
+) -> std::io::Result<()> {
+    if !sha256_verified {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Refusing to silently launch an unverified installer (missing SHA-256 verification)",
+        ));
+    }
     std::process::Command::new(installer_path)
         .args([
             "/SILENT",
@@ -256,6 +324,14 @@ mod tests {
         assert!(is_newer_version("0.2.1", "0.2.0"));
         assert!(!is_newer_version("0.2.0", "0.2.0"));
         assert!(!is_newer_version("0.1.9", "0.2.0"));
+        assert!(!is_newer_version("0.6.1-rc.1", "0.6.0"));
+        assert!(!is_newer_version("0.6.0-beta.2", "0.6.0"));
+    }
+
+    #[test]
+    fn unverified_installer_refused() {
+        let res = launch_installer_and_restart(Path::new("nonexistent.exe"), false);
+        assert!(res.is_err());
     }
 
     #[test]

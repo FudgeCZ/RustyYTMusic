@@ -7,8 +7,10 @@ pub struct DspProcessor {
     eq_settings: EqSettings,
     filters_l: [DirectForm2Transposed<f32>; 5],
     filters_r: [DirectForm2Transposed<f32>; 5],
-    pub normalize_enabled: bool,
-    pub track_loudness_db: Option<f32>,
+    normalize_enabled: bool,
+    target_lufs: f32,
+    track_loudness_db: Option<f32>,
+    cached_norm_gain: f32,
     pub volume: f32,
     pub muted: bool,
 }
@@ -25,7 +27,9 @@ impl DspProcessor {
             filters_l,
             filters_r,
             normalize_enabled: true,
+            target_lufs: -14.0,
             track_loudness_db: None,
+            cached_norm_gain: 1.0,
             volume: 0.85,
             muted: false,
         }
@@ -46,6 +50,46 @@ impl DspProcessor {
         }
     }
 
+    pub fn set_normalize_enabled(&mut self, enabled: bool) {
+        if self.normalize_enabled != enabled {
+            self.normalize_enabled = enabled;
+            self.recompute_norm_gain();
+        }
+    }
+
+    pub fn set_target_lufs(&mut self, target_lufs: f32) {
+        let clamped = if target_lufs.is_finite() {
+            target_lufs.clamp(-30.0, -5.0)
+        } else {
+            -14.0
+        };
+        if (self.target_lufs - clamped).abs() > 1e-4 {
+            self.target_lufs = clamped;
+            self.recompute_norm_gain();
+        }
+    }
+
+    pub fn target_lufs(&self) -> f32 {
+        self.target_lufs
+    }
+
+    pub fn set_track_loudness(&mut self, loudness_db: Option<f32>) {
+        self.track_loudness_db = loudness_db.filter(|v| v.is_finite());
+        self.recompute_norm_gain();
+    }
+
+    fn recompute_norm_gain(&mut self) {
+        self.cached_norm_gain = if !self.normalize_enabled {
+            1.0
+        } else if let Some(ldb) = self.track_loudness_db {
+            // YouTube's `loudnessDb` is relative to -14 LUFS (positive = louder than -14 LUFS).
+            let delta_db = ((self.target_lufs + 14.0) - ldb).clamp(-18.0, 9.0);
+            10.0_f32.powf(delta_db / 20.0)
+        } else {
+            1.0
+        };
+    }
+
     fn rebuild_filters(&mut self) {
         self.filters_l = Self::build_filters(self.sample_rate, &self.eq_settings.bands_db);
         self.filters_r = Self::build_filters(self.sample_rate, &self.eq_settings.bands_db);
@@ -61,26 +105,23 @@ impl DspProcessor {
                 freq.hz(),
                 1.0, // musical Q
             )
-            .unwrap_or_else(|_| {
-                Coefficients::<f32>::from_params(Type::AllPass, sr.hz(), 1000.0.hz(), 0.707)
-                    .unwrap()
+            .or_else(|_| Coefficients::<f32>::from_params(Type::AllPass, sr.hz(), 1000.0.hz(), 0.707))
+            .unwrap_or(Coefficients {
+                a1: 0.0,
+                a2: 0.0,
+                b0: 1.0,
+                b1: 0.0,
+                b2: 0.0,
             });
             DirectForm2Transposed::<f32>::new(coeffs)
         };
         [make(0), make(1), make(2), make(3), make(4)]
     }
 
-    /// Computes linear loudness gain targeting -14 LUFS from YouTube's `loudnessDb`.
-    /// YouTube's `loudnessDb` is relative to -14 LUFS (positive = louder than -14 LUFS).
+    /// Returns cached linear loudness gain targeting `target_lufs` from YouTube's `loudnessDb`.
+    #[inline]
     pub fn normalization_gain(&self) -> f32 {
-        if !self.normalize_enabled {
-            return 1.0;
-        }
-        let Some(ldb) = self.track_loudness_db else {
-            return 1.0;
-        };
-        let delta_db = (-ldb).clamp(-12.0, 6.0);
-        10.0_f32.powf(delta_db / 20.0)
+        self.cached_norm_gain
     }
 
     /// Processes a single stereo sample pair `(l, r)` through EQ, loudness normalization, volume, and soft limiter.
@@ -97,7 +138,7 @@ impl DspProcessor {
             }
         }
 
-        let gain = self.normalization_gain() * self.volume.clamp(0.0, 1.5);
+        let gain = self.cached_norm_gain * self.volume.clamp(0.0, 1.5);
         l *= gain;
         r *= gain;
 
@@ -139,10 +180,18 @@ mod tests {
     #[test]
     fn normalization_reduces_loud_tracks() {
         let mut dsp = DspProcessor::new(48_000);
-        dsp.normalize_enabled = true;
-        dsp.track_loudness_db = Some(6.0); // 6 dB louder than -14 LUFS
+        dsp.set_normalize_enabled(true);
+        dsp.set_track_loudness(Some(6.0)); // 6 dB louder than -14 LUFS
         let g = dsp.normalization_gain();
         assert!((g - 0.501187).abs() < 0.01);
+
+        dsp.set_target_lufs(-18.0); // 4 dB quieter target => -10 dB total
+        assert!((dsp.normalization_gain() - 10.0_f32.powf(-10.0 / 20.0)).abs() < 1e-4);
+
+        dsp.set_target_lufs(-100.0); // clamped to -30
+        assert!((dsp.target_lufs() - (-30.0)).abs() < 1e-5);
+        dsp.set_target_lufs(5.0); // clamped to -5
+        assert!((dsp.target_lufs() - (-5.0)).abs() < 1e-5);
     }
 
     #[test]

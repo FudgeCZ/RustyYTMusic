@@ -16,12 +16,22 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
 }
 
 impl Database {
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
@@ -42,7 +52,7 @@ impl Database {
     }
 
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS settings (
@@ -114,7 +124,7 @@ impl Database {
 
     // ---- Settings ----
     pub fn load_settings(&self) -> AppSettings {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let val: Option<String> = conn
             .query_row(
                 "SELECT value_json FROM settings WHERE key = 'app_settings'",
@@ -129,7 +139,7 @@ impl Database {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
         let json = serde_json::to_string(settings)?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO settings (key, value_json) VALUES ('app_settings', ?1)
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
@@ -140,7 +150,7 @@ impl Database {
 
     // ---- Pinned playlists ----
     pub fn list_pinned_playlists(&self) -> Vec<PlaylistSummary> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = match conn.prepare(
             "SELECT id, title, subtitle, thumbnail_url, is_local FROM pinned_playlists ORDER BY pinned_at ASC",
         ) {
@@ -164,7 +174,7 @@ impl Database {
     }
 
     pub fn pin_playlist(&self, summary: &PlaylistSummary) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO pinned_playlists (id, title, subtitle, thumbnail_url, is_local, pinned_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -182,7 +192,7 @@ impl Database {
     }
 
     pub fn unpin_playlist(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM pinned_playlists WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -190,7 +200,7 @@ impl Database {
     // ---- Local playlists ----
     pub fn create_local_playlist(&self, title: &str, description: Option<&str>) -> Result<String> {
         let id = format!("local_{}_{}", now_unix(), rand::random::<u32>());
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO local_playlists (id, title, description, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![id, title, description, now_unix()],
@@ -199,7 +209,7 @@ impl Database {
     }
 
     pub fn list_local_playlists(&self) -> Vec<PlaylistSummary> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = match conn.prepare(
             "SELECT lp.id, lp.title, COALESCE(lp.description, 'Local Playlist'),
                     (SELECT COUNT(*) FROM local_playlist_tracks lpt WHERE lpt.playlist_id = lp.id)
@@ -227,21 +237,23 @@ impl Database {
 
     pub fn add_track_to_local_playlist(&self, playlist_id: &str, track: &Track) -> Result<()> {
         let json = serde_json::to_string(track)?;
-        let conn = self.conn.lock().unwrap();
-        let next_pos: i64 = conn.query_row(
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let next_pos: i64 = tx.query_row(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM local_playlist_tracks WHERE playlist_id = ?1",
             params![playlist_id],
             |r| r.get(0),
         )?;
-        conn.execute(
+        tx.execute(
             "INSERT INTO local_playlist_tracks (playlist_id, position, video_id, track_json) VALUES (?1, ?2, ?3, ?4)",
             params![playlist_id, next_pos, track.video_id, json],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn get_local_playlist(&self, playlist_id: &str) -> Option<PlaylistDetail> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let (title, description): (String, Option<String>) = conn
             .query_row(
                 "SELECT title, description FROM local_playlists WHERE id = ?1",
@@ -277,34 +289,40 @@ impl Database {
     // ---- Play history ----
     pub fn record_play(&self, track: &Track) -> Result<()> {
         let json = serde_json::to_string(track)?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO play_history (video_id, track_json, played_at) VALUES (?1, ?2, ?3)",
             params![track.video_id, json, now_unix()],
         )?;
-        // Keep last 500 entries
+        // Keep last 5000 entries
         conn.execute(
-            "DELETE FROM play_history WHERE id NOT IN (SELECT id FROM play_history ORDER BY played_at DESC LIMIT 500)",
+            "DELETE FROM play_history WHERE id NOT IN (SELECT id FROM play_history ORDER BY played_at DESC, id DESC LIMIT 5000)",
             [],
         )?;
         Ok(())
     }
 
     pub fn recent_history(&self, limit: usize) -> Vec<Track> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = match conn
-            .prepare("SELECT track_json FROM play_history ORDER BY played_at DESC LIMIT ?1")
-        {
+        let conn = self.lock_conn();
+        let mut stmt = match conn.prepare(
+            "SELECT h.track_json
+             FROM play_history h
+             INNER JOIN (
+                 SELECT video_id, MAX(id) AS max_id
+                 FROM play_history
+                 GROUP BY video_id
+             ) latest ON h.id = latest.max_id
+             ORDER BY h.played_at DESC, h.id DESC
+             LIMIT ?1",
+        ) {
             Ok(s) => s,
             Err(_) => return vec![],
         };
-        let mut seen = std::collections::HashSet::new();
         stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))
             .ok()
             .map(|rows| {
                 rows.filter_map(|s| s.ok())
                     .filter_map(|j| serde_json::from_str::<Track>(&j).ok())
-                    .filter(|t| seen.insert(t.video_id.clone()))
                     .collect()
             })
             .unwrap_or_default()
@@ -312,7 +330,7 @@ impl Database {
 
     // ---- Lyrics cache & per-track offset ----
     pub fn get_cached_lyrics(&self, key: &str) -> Option<LyricsData> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let json: Option<String> = conn
             .query_row(
                 "SELECT lyrics_json FROM lyrics_cache WHERE cache_key = ?1",
@@ -327,7 +345,7 @@ impl Database {
 
     pub fn save_cached_lyrics(&self, key: &str, data: &LyricsData) -> Result<()> {
         let json = serde_json::to_string(data)?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO lyrics_cache (cache_key, lyrics_json, fetched_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(cache_key) DO UPDATE SET lyrics_json = excluded.lyrics_json, fetched_at = excluded.fetched_at",
@@ -337,7 +355,7 @@ impl Database {
     }
 
     pub fn get_lyrics_offset(&self, video_id: &str) -> i64 {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT offset_ms FROM lyrics_offsets WHERE video_id = ?1",
             params![video_id],
@@ -350,7 +368,7 @@ impl Database {
     }
 
     pub fn set_lyrics_offset(&self, video_id: &str, offset_ms: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO lyrics_offsets (video_id, offset_ms) VALUES (?1, ?2)
              ON CONFLICT(video_id) DO UPDATE SET offset_ms = excluded.offset_ms",
@@ -361,7 +379,7 @@ impl Database {
 
     // ---- LRU Audio Cache ----
     pub fn get_cached_audio(&self, video_id: &str) -> Option<PathBuf> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let path_str: Option<String> = conn
             .query_row(
                 "SELECT file_path FROM lru_audio_cache WHERE video_id = ?1",
@@ -376,7 +394,7 @@ impl Database {
             if pb.exists() {
                 let _ = conn.execute(
                     "UPDATE lru_audio_cache SET last_accessed = ?1 WHERE video_id = ?2",
-                    params![now_unix(), video_id],
+                    params![now_unix_ms(), video_id],
                 );
                 return Some(pb);
             } else {
@@ -396,7 +414,7 @@ impl Database {
         size_bytes: u64,
         max_bytes: u64,
     ) -> Result<Vec<PathBuf>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO lru_audio_cache (video_id, file_path, size_bytes, last_accessed)
              VALUES (?1, ?2, ?3, ?4)
@@ -405,7 +423,7 @@ impl Database {
                 video_id,
                 file_path.to_string_lossy().to_string(),
                 size_bytes as i64,
-                now_unix(),
+                now_unix_ms(),
             ],
         )?;
 
@@ -442,7 +460,7 @@ impl Database {
     }
 
     pub fn audio_cache_size_bytes(&self) -> u64 {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT COALESCE(SUM(size_bytes), 0) FROM lru_audio_cache",
             [],
@@ -453,7 +471,7 @@ impl Database {
     }
 
     pub fn clear_audio_cache(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare("SELECT file_path FROM lru_audio_cache")?;
         let paths: Vec<String> = stmt
             .query_map([], |r| r.get(0))?
@@ -476,7 +494,7 @@ impl Database {
         let mut saved = track.clone();
         saved.offline_path = Some(file_path.to_path_buf());
         let json = serde_json::to_string(&saved)?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO offline_tracks (video_id, file_path, size_bytes, track_json, downloaded_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -493,7 +511,7 @@ impl Database {
     }
 
     pub fn get_offline_path(&self, video_id: &str) -> Option<PathBuf> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let path_str: Option<String> = conn
             .query_row(
                 "SELECT file_path FROM offline_tracks WHERE video_id = ?1",
@@ -507,7 +525,7 @@ impl Database {
     }
 
     pub fn list_offline_tracks(&self) -> Vec<Track> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = match conn
             .prepare("SELECT track_json, file_path FROM offline_tracks ORDER BY downloaded_at DESC")
         {
@@ -533,7 +551,7 @@ impl Database {
     }
 
     pub fn remove_offline_track(&self, video_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         if let Some(fp) = conn
             .query_row(
                 "SELECT file_path FROM offline_tracks WHERE video_id = ?1",
@@ -555,7 +573,7 @@ impl Database {
     pub fn compute_recap(&self, days: Option<i64>, local_offset_secs: i64) -> RecapStats {
         let now = now_unix();
         let cutoff = days.map(|d| now.saturating_sub(d.max(1) * 86_400)).unwrap_or(0);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = match conn.prepare(
             "SELECT track_json, played_at FROM play_history WHERE played_at >= ?1 ORDER BY played_at DESC",
         ) {
@@ -793,5 +811,72 @@ mod tests {
         assert_eq!(stats.top_tracks[0].play_count, 2);
         assert_eq!(stats.top_artists[0].name, "Alpha");
         assert_eq!(stats.daily_plays.len(), 7);
+    }
+
+    #[test]
+    fn pins_local_playlists_lyrics_cache_and_recent_history_dedup() {
+        let db = Database::open_in_memory().unwrap();
+        let summary = PlaylistSummary {
+            id: "PL_TEST".into(),
+            title: "My Mix".into(),
+            subtitle: "User".into(),
+            thumbnail_url: None,
+            is_local: false,
+            is_pinned: true,
+            track_count: None,
+        };
+        db.pin_playlist(&summary).unwrap();
+        assert_eq!(db.list_pinned_playlists().len(), 1);
+        db.unpin_playlist("PL_TEST").unwrap();
+        assert!(db.list_pinned_playlists().is_empty());
+
+        let t = |id: &str| Track {
+            video_id: id.into(),
+            counterpart_video_id: None,
+            title: format!("Title {id}"),
+            artists: vec![],
+            album: None,
+            duration_ms: 120_000,
+            thumbnail_url: None,
+            is_explicit: false,
+            like_status: crate::models::LikeStatus::Indifferent,
+            loudness_db: None,
+            video_type: crate::models::MusicVideoType::AtvSong,
+            playlist_set_video_id: None,
+            offline_path: None,
+        };
+
+        let pid = db.create_local_playlist("Roadtrip", Some("Favorites")).unwrap();
+        db.add_track_to_local_playlist(&pid, &t("a")).unwrap();
+        db.add_track_to_local_playlist(&pid, &t("b")).unwrap();
+        let detail = db.get_local_playlist(&pid).unwrap();
+        assert_eq!(detail.tracks.len(), 2);
+        assert_eq!(detail.tracks[0].video_id, "a");
+        assert_eq!(detail.tracks[1].video_id, "b");
+        assert_eq!(db.list_local_playlists()[0].track_count, Some(2));
+
+        let lyr = LyricsData {
+            source: crate::models::LyricsSource::LrcLib,
+            is_synced: true,
+            lines: vec![crate::models::LyricLine {
+                start_ms: 1000,
+                end_ms: 3000,
+                text: "Hello".into(),
+            }],
+        };
+        db.save_cached_lyrics("k1", &lyr).unwrap();
+        assert_eq!(db.get_cached_lyrics("k1"), Some(lyr));
+        db.set_lyrics_offset("v1", -250).unwrap();
+        assert_eq!(db.get_lyrics_offset("v1"), -250);
+
+        // Dedup happens BEFORE LIMIT: playing v3 twice then v2 twice then v1 must still return [v1, v2, v3] for LIMIT 3
+        db.record_play(&t("v3")).unwrap();
+        db.record_play(&t("v3")).unwrap();
+        db.record_play(&t("v2")).unwrap();
+        db.record_play(&t("v2")).unwrap();
+        db.record_play(&t("v1")).unwrap();
+        let recent = db.recent_history(3);
+        let ids: Vec<&str> = recent.iter().map(|x| x.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["v1", "v2", "v3"]);
     }
 }

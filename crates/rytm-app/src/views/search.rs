@@ -78,17 +78,29 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if app.search_loading {
         // Sleek Spotify-style shimmer skeleton while searching
         let phase = app.anim.phase;
-        let top_skel = ShimmerBox::new(380.0, 224.0, 14.0, phase).view();
-        let mut rows_skel = column![].spacing(10).width(Length::Fill);
+        let top_skel = container(ShimmerBox::new(320.0, 224.0, 14.0, phase).view())
+            .width(Length::FillPortion(4))
+            .clip(true);
+        let mut rows_skel = column![].spacing(10).width(Length::FillPortion(6)).clip(true);
         for _ in 0..4 {
-            rows_skel = rows_skel.push(ShimmerBox::new(560.0, 50.0, 8.0, phase).view());
+            rows_skel = rows_skel.push(
+                container(ShimmerBox::new(420.0, 50.0, 8.0, phase).view())
+                    .width(Length::Fill)
+                    .clip(true),
+            );
         }
-        content = content.push(row![top_skel, rows_skel].spacing(22).width(Length::Fill));
+        content = content.push(row![top_skel, rows_skel].spacing(18).width(Length::Fill));
         let mut card_skel = row![].spacing(14);
         for _ in 0..5 {
-            card_skel = card_skel.push(ShimmerBox::new(168.0, 210.0, 12.0, phase).view());
+            card_skel = card_skel.push(ShimmerBox::new(156.0, 204.0, 12.0, phase).view());
         }
-        content = content.push(card_skel);
+        content = content.push(smooth_h(
+            scrollable(card_skel)
+                .style(theme::subtle_scrollable_style)
+                .direction(scrollable::Direction::Horizontal(
+                    scrollable::Scrollbar::new().width(0).scroller_width(0),
+                )),
+        ));
     } else if let Some(res) = &app.search_results {
         if matches!(app.search_tab, SearchTab::All) {
             // Spotify-style split hero: Top Result (left) + Top Songs (right)
@@ -154,7 +166,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 let inner = stack![
                     column![
                         thumb,
-                        space::vertical().height(12),
+                        space::vertical().height(10),
                         row![
                             container(
                                 text(kind_badge)
@@ -179,28 +191,39 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         .spacing(8)
                         .align_y(Alignment::Center),
                         space::vertical().height(4),
-                        text(theme::truncate_ellipsis(&top.title, 26))
-                            .size(26)
-                            .font(theme::font_bold())
-                            .wrapping(text::Wrapping::None)
-                            .color(TEXT_PRIMARY),
-                        text(theme::truncate_ellipsis(&top.subtitle, 36))
-                            .size(13)
-                            .wrapping(text::Wrapping::None)
-                            .color(TEXT_SECONDARY),
+                        container(
+                            text(theme::truncate_ellipsis(&top.title, 26))
+                                .size(22)
+                                .font(theme::font_bold())
+                                .wrapping(text::Wrapping::None)
+                                .color(TEXT_PRIMARY),
+                        )
+                        .padding(iced::Padding { top: 0.0, right: 56.0, bottom: 0.0, left: 0.0 })
+                        .width(Length::Fill)
+                        .clip(true),
+                        container(
+                            text(theme::truncate_ellipsis(&top.subtitle, 36))
+                                .size(12.5)
+                                .wrapping(text::Wrapping::None)
+                                .color(TEXT_SECONDARY),
+                        )
+                        .padding(iced::Padding { top: 0.0, right: 56.0, bottom: 0.0, left: 0.0 })
+                        .width(Length::Fill)
+                        .clip(true),
                     ]
                     .spacing(3)
                     .padding(20)
+                    .clip(true)
                     .width(Length::Fill),
                     container(play_fab)
                         .width(Length::Fill)
                         .height(Length::Fill)
-                        .padding(18)
+                        .padding(16)
                         .align_x(Alignment::End)
                         .align_y(Alignment::End),
                 ]
                 .width(Length::Fill)
-                .height(Length::Fixed(226.0));
+                .height(Length::Fixed(240.0));
 
                 column![
                     text(s.top_result)
@@ -315,6 +338,52 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
         if matches!(app.search_tab, SearchTab::All | SearchTab::Playlists) && !res.playlists.is_empty() {
             content = content.push(shelf_section(app, s.playlists_label, &res.playlists));
+        }
+
+        let no_results = match app.search_tab {
+            SearchTab::All => {
+                res.top_result.is_none()
+                    && res.songs.is_empty()
+                    && res.videos.is_empty()
+                    && res.albums.is_empty()
+                    && res.artists.is_empty()
+                    && res.playlists.is_empty()
+            }
+            SearchTab::Songs => res.songs.is_empty(),
+            SearchTab::Videos => res.videos.is_empty(),
+            SearchTab::Albums => res.albums.is_empty(),
+            SearchTab::Artists => res.artists.is_empty(),
+            SearchTab::Playlists => res.playlists.is_empty(),
+        };
+        if no_results {
+            content = content.push(
+                container(
+                    column![
+                        icons::search(26.0, TEXT_MUTED),
+                        text(if app.settings.language == rytm_core::AppLanguage::Czech {
+                            format!("Pro „{}“ nebyly nalezeny žádné výsledky", res.query)
+                        } else {
+                            format!("No results found for \"{}\"", res.query)
+                        })
+                        .size(15)
+                        .font(theme::font_semibold())
+                        .color(TEXT_PRIMARY),
+                        text(if app.settings.language == rytm_core::AppLanguage::Czech {
+                            "Zkuste jiný dotaz nebo přepněte záložku filtru."
+                        } else {
+                            "Try a different query or switch the filter tab."
+                        })
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                    ]
+                    .spacing(8)
+                    .align_x(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([36, 20])
+                .align_x(Alignment::Center)
+                .style(theme::card_style_default),
+            );
         }
     } else {
         // Rich empty search state with recent searches & quick mood pills

@@ -5,7 +5,7 @@ use rytm_core::{LikeStatus, LyricsData, RepeatMode};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tracing::{info, warn};
 
 #[derive(Debug, Clone)]
@@ -57,6 +57,13 @@ struct BridgeState {
 
 pub struct BridgeServer {
     snapshot: Arc<RwLock<BridgeSnapshot>>,
+    shutdown: Arc<Notify>,
+}
+
+impl Drop for BridgeServer {
+    fn drop(&mut self) {
+        self.shutdown.notify_waiters();
+    }
 }
 
 impl BridgeServer {
@@ -67,6 +74,7 @@ impl BridgeServer {
         pear_compat: bool,
     ) -> (Self, mpsc::UnboundedReceiver<BridgeCommand>) {
         let snapshot = Arc::new(RwLock::new(BridgeSnapshot::default()));
+        let shutdown = Arc::new(Notify::new());
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
         let state = BridgeState {
@@ -81,13 +89,17 @@ impl BridgeServer {
 
         for p in ports {
             let st = state.clone();
+            let sd = shutdown.clone();
             tokio::spawn(async move {
                 let app = build_router(st);
                 let addr = SocketAddr::from(([127, 0, 0, 1], p));
                 match tokio::net::TcpListener::bind(addr).await {
                     Ok(listener) => {
                         info!("RustyYTMusic HTTP Bridge listening on http://{addr}");
-                        if let Err(e) = axum::serve(listener, app).await {
+                        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+                            sd.notified().await;
+                        });
+                        if let Err(e) = server.await {
                             warn!("Bridge server on {addr} exited: {e}");
                         }
                     }
@@ -98,13 +110,12 @@ impl BridgeServer {
             });
         }
 
-        (Self { snapshot }, cmd_rx)
+        (Self { snapshot, shutdown }, cmd_rx)
     }
 
     pub fn update_snapshot(&self, update: impl FnOnce(&mut BridgeSnapshot)) {
-        if let Ok(mut guard) = self.snapshot.write() {
-            update(&mut guard);
-        }
+        let mut guard = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
+        update(&mut guard);
     }
 }
 
@@ -135,7 +146,7 @@ async fn handle_auth(Path(client_id): Path<String>) -> Json<AuthResponse> {
 }
 
 async fn handle_song(State(st): State<BridgeState>) -> Json<serde_json::Value> {
-    let snap = st.snapshot.read().unwrap();
+    let snap = st.snapshot.read().unwrap_or_else(|e| e.into_inner());
     match &snap.song {
         Some(s) => Json(serde_json::to_value(s).unwrap_or_default()),
         None => Json(serde_json::json!({})),
@@ -148,7 +159,7 @@ struct ShuffleResp {
 }
 
 async fn handle_get_shuffle(State(st): State<BridgeState>) -> Json<ShuffleResp> {
-    let snap = st.snapshot.read().unwrap();
+    let snap = st.snapshot.read().unwrap_or_else(|e| e.into_inner());
     Json(ShuffleResp {
         state: snap.shuffle,
     })
@@ -165,7 +176,7 @@ struct RepeatResp {
 }
 
 async fn handle_get_repeat(State(st): State<BridgeState>) -> Json<RepeatResp> {
-    let snap = st.snapshot.read().unwrap();
+    let snap = st.snapshot.read().unwrap_or_else(|e| e.into_inner());
     Json(RepeatResp {
         mode: snap.repeat.as_bridge_str(),
     })
@@ -207,7 +218,7 @@ async fn handle_prev(State(st): State<BridgeState>) -> Json<serde_json::Value> {
 }
 
 async fn handle_lyrics(State(st): State<BridgeState>) -> Json<serde_json::Value> {
-    let snap = st.snapshot.read().unwrap();
+    let snap = st.snapshot.read().unwrap_or_else(|e| e.into_inner());
     match &snap.lyrics {
         Some(l) => Json(serde_json::to_value(l).unwrap_or_default()),
         None => Json(serde_json::json!(null)),

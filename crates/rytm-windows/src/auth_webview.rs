@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, ShowWindow,
+    GetMessageW, IsWindow, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, ShowWindow,
     TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{HSTRING, Interface, PCWSTR, PWSTR, w};
@@ -44,6 +44,7 @@ pub fn launch_google_signin_dialog(user_data_dir: PathBuf) -> oneshot::Receiver<
 struct WindowState {
     controller: Option<ICoreWebView2Controller>,
     captured_cookie: Option<String>,
+    closed: bool,
 }
 
 fn run_webview2_login_loop(user_data_dir: PathBuf) -> Result<String> {
@@ -86,6 +87,7 @@ fn run_webview2_login_loop(user_data_dir: PathBuf) -> Result<String> {
         let state = Arc::new(Mutex::new(WindowState {
             controller: None,
             captured_cookie: None,
+            closed: false,
         }));
 
         // Store raw HWND-safe state pointer in thread-local for WndProc resize/close
@@ -111,6 +113,10 @@ fn run_webview2_login_loop(user_data_dir: PathBuf) -> Result<String> {
                     return Ok(());
                 }
                 let Some(env) = env else {
+                    warn!("WebView2 environment returned null");
+                    unsafe {
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
                     return Ok(());
                 };
 
@@ -118,11 +124,30 @@ fn run_webview2_login_loop(user_data_dir: PathBuf) -> Result<String> {
                 let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                     move |hr, ctrl| {
                         if hr.is_err() {
+                            warn!("WebView2 controller creation failed: {:?}", hr);
+                            unsafe {
+                                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
                             return Ok(());
                         }
                         let Some(ctrl) = ctrl else {
+                            warn!("WebView2 controller returned null");
+                            unsafe {
+                                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                            }
                             return Ok(());
                         };
+
+                        let is_closed = state_ctrl
+                            .lock()
+                            .map(|g| g.closed)
+                            .unwrap_or(true);
+                        if is_closed || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                            unsafe {
+                                let _ = ctrl.Close();
+                            }
+                            return Ok(());
+                        }
 
                         let mut rect = RECT::default();
                         unsafe {
@@ -167,7 +192,15 @@ fn run_webview2_login_loop(user_data_dir: PathBuf) -> Result<String> {
                             }
                         }
 
-                        state_ctrl.lock().unwrap().controller = Some(ctrl);
+                        let mut st = state_ctrl.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.closed {
+                            drop(st);
+                            unsafe {
+                                let _ = ctrl.Close();
+                            }
+                        } else {
+                            st.controller = Some(ctrl);
+                        }
                         Ok(())
                     },
                 ));
@@ -200,13 +233,17 @@ fn run_webview2_login_loop(user_data_dir: PathBuf) -> Result<String> {
 
         // Explicitly close WebView2 controller so zero WebView2 processes linger
         let captured = {
-            let mut st = state.lock().unwrap();
-            if let Some(ctrl) = st.controller.take() {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+            let ctrl = st.controller.take();
+            let cookie = st.captured_cookie.take();
+            drop(st);
+            if let Some(ctrl) = ctrl {
                 unsafe {
                     let _ = ctrl.Close();
                 }
             }
-            st.captured_cookie.take()
+            cookie
         };
 
         CURRENT_STATE.with(|cell| {
@@ -292,10 +329,12 @@ fn check_cookies_and_finish(
                     "Captured {} YouTube Music cookies via WebView2 (has_psidts={has_psidts})",
                     pairs.len()
                 );
-                state.lock().unwrap().captured_cookie = Some(pairs.join("; "));
+                if let Ok(mut guard) = state.lock() {
+                    guard.captured_cookie = Some(pairs.join("; "));
+                }
                 // Only auto-close once PSIDTS is present so Google accepts the session
                 // for personalized Home, Library, and Liked Songs.
-                if has_psidts {
+                if has_psidts && unsafe { IsWindow(Some(hwnd)).as_bool() } {
                     unsafe {
                         let _ = PostMessageW(Some(hwnd), WM_AUTH_COMPLETE, WPARAM(0), LPARAM(0));
                     }
@@ -325,8 +364,12 @@ unsafe extern "system" fn auth_wnd_proc(
         WM_SIZE => {
             CURRENT_STATE.with(|cell| {
                 if let Some(st) = cell.borrow().as_ref() {
-                    if let Ok(guard) = st.lock() {
-                        if let Some(ctrl) = guard.controller.as_ref() {
+                    let ctrl = st
+                        .lock()
+                        .ok()
+                        .and_then(|g| if g.closed { None } else { g.controller.clone() });
+                    if let Some(ctrl) = ctrl {
+                        if unsafe { IsWindow(Some(hwnd)).as_bool() } {
                             let mut rect = RECT::default();
                             unsafe {
                                 let _ = GetClientRect(hwnd, &mut rect);
@@ -339,6 +382,13 @@ unsafe extern "system" fn auth_wnd_proc(
             LRESULT(0)
         }
         WM_AUTH_COMPLETE | WM_CLOSE => {
+            CURRENT_STATE.with(|cell| {
+                if let Some(st) = cell.borrow().as_ref() {
+                    if let Ok(mut g) = st.lock() {
+                        g.closed = true;
+                    }
+                }
+            });
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }

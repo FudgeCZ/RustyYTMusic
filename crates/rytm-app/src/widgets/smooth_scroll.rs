@@ -369,8 +369,23 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SmoothScroll<'a, Message>
                         &mut temp_shell,
                         viewport,
                     );
+                    let layout_invalid = temp_shell.is_layout_invalid();
+                    let widgets_invalid = temp_shell.are_widgets_invalid();
+                    let redraw_req = temp_shell.redraw_request();
+                    drop(temp_shell);
                     for m in temp_msgs {
                         shell.publish(m);
+                    }
+                    if layout_invalid {
+                        shell.invalidate_layout();
+                    }
+                    if widgets_invalid {
+                        shell.invalidate_widgets();
+                    }
+                    if redraw_req == window::RedrawRequest::NextFrame {
+                        shell.request_redraw();
+                    } else if let window::RedrawRequest::At(at) = redraw_req {
+                        shell.request_redraw_at(at);
                     }
 
                     if state.rem_x.abs() > 0.05 || state.rem_y.abs() > 0.05 {

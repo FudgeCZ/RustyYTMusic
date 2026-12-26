@@ -79,11 +79,11 @@ pub fn view(app: &App) -> Element<'_, Message> {
             ..Default::default()
         }),
         text(artist.name.as_str())
-            .size(44)
+            .size(36)
             .font(theme::font_bold())
             .color(TEXT_PRIMARY),
     ]
-    .spacing(8);
+    .spacing(6);
 
     if let Some(subs) = &artist.subscribers {
         hero_meta = hero_meta.push(
@@ -94,7 +94,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         );
     }
     if let Some(desc) = &artist.description {
-        let short = theme::truncate_ellipsis(desc, 190);
+        let short = theme::truncate_ellipsis(desc, 120);
         hero_meta = hero_meta.push(text(short).size(12).color(Color::from_rgba(1.0, 1.0, 1.0, 0.56)));
     }
 
@@ -167,44 +167,55 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
     let hero_foreground = container(
         row![framed_thumb, hero_meta]
-            .spacing(26)
+            .spacing(22)
             .align_y(Alignment::End),
     )
-    .padding([34, 28])
+    .padding([24, 24])
     .width(Length::Fill);
 
-    let hero_bg_el: Element<'_, Message> = if let Some(h) = blurred_banner {
-        stack![
-            image(h)
-                .width(Length::Fill)
-                .height(Length::Fixed(248.0))
-                .content_fit(ContentFit::Cover),
-            MeshBackdrop::new(artist_accent, 0.0, 0.45, 0.0).view(),
-            container(space::horizontal())
-                .width(Length::Fill)
-                .height(Length::Fixed(248.0))
-                .style(move |_| container::Style {
-                    background: Some(scrim),
-                    ..Default::default()
-                }),
-            container(hero_foreground)
-                .width(Length::Fill)
-                .height(Length::Fixed(248.0))
-                .align_y(Alignment::End),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fixed(248.0))
-        .into()
-    } else {
-        let hero_grad = pal.hero_gradient(0.55);
-        container(hero_foreground)
+    // Estimate a generous constant hero height so blurred_banner arrival never swaps the
+    // widget tree shape, jumps layout, or clips the badge / name on narrow viewports.
+    let hero_h = 248.0
+        + if artist.name.chars().count() > 22 { 40.0 } else { 0.0 }
+        + if artist.description.as_ref().is_some_and(|d| !d.trim().is_empty()) { 30.0 } else { 0.0 }
+        + if artist.subscribers.is_some() { 18.0 } else { 0.0 };
+
+    let hero_grad = pal.hero_gradient(0.55);
+    let bg_layer: Element<'_, Message> = if let Some(h) = blurred_banner {
+        image(h)
             .width(Length::Fill)
+            .height(Length::Fixed(hero_h))
+            .content_fit(ContentFit::Cover)
+            .into()
+    } else {
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fixed(hero_h))
             .style(move |_| container::Style {
                 background: Some(hero_grad),
                 ..Default::default()
             })
             .into()
     };
+
+    let hero_bg_el: Element<'_, Message> = stack![
+        bg_layer,
+        MeshBackdrop::new(artist_accent, 0.0, 0.45, 0.0).view(),
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fixed(hero_h))
+            .style(move |_| container::Style {
+                background: Some(scrim),
+                ..Default::default()
+            }),
+        container(hero_foreground)
+            .width(Length::Fill)
+            .height(Length::Fixed(hero_h))
+            .align_y(Alignment::End),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fixed(hero_h))
+    .into();
 
     let hero = container(hero_bg_el)
         .width(Length::Fill)
@@ -357,6 +368,41 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 ),
             ]
             .spacing(12),
+        );
+    }
+
+    if artist.top_songs.is_empty()
+        && artist.albums.is_empty()
+        && artist.singles.is_empty()
+        && artist.related_artists.is_empty()
+    {
+        body = body.push(
+            container(
+                column![
+                    text("No artist details available")
+                        .size(15)
+                        .font(theme::font_semibold())
+                        .color(TEXT_PRIMARY),
+                    text("This artist page returned no songs or releases. Try going back or opening another artist.")
+                        .size(12.5)
+                        .color(TEXT_SECONDARY),
+                    button(
+                        text("Go Back")
+                            .size(12)
+                            .font(theme::font_medium())
+                            .color(TEXT_PRIMARY),
+                    )
+                    .on_press(Message::NavBack)
+                    .style(theme::pill_button_style(false, artist_accent))
+                    .padding([6, 16]),
+                ]
+                .spacing(8)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding(28)
+            .align_x(Alignment::Center)
+            .style(theme::card_style_default),
         );
     }
 

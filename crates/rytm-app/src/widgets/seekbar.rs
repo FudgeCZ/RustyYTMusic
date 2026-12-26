@@ -190,10 +190,16 @@ impl<Message> canvas::Program<Message> for SeekBar<Message> {
         }
 
         // Subtle playhead breathing glow while playing (even when not hovered)
-        let cx = fill_w.clamp(6.0, (bounds.width - 6.0).max(6.0));
+        let knob_r = 6.0_f32.min((bounds.height * 0.45).max(3.0));
+        let halo_r = 10.0_f32.min((bounds.height * 0.5).max(knob_r));
+        let cx = if fill_w <= 0.5 {
+            0.0
+        } else {
+            fill_w.clamp(knob_r, (bounds.width - knob_r).max(knob_r))
+        };
         if self.playing && !active && fill_w > 2.0 {
             let pulse = (self.phase * 3.1).sin() * 0.5 + 0.5;
-            let glow_r = 4.5 + pulse * 3.2;
+            let glow_r = (4.5 + pulse * 3.2).min(bounds.height * 0.5);
             let glow_a = 0.14 + pulse * 0.14;
             frame.fill(
                 &Path::circle(Point::new(cx, bounds.height * 0.5), glow_r),
@@ -206,7 +212,13 @@ impl<Message> canvas::Program<Message> for SeekBar<Message> {
 
         // Thumb knob + subtle glow halo on hover/drag
         if active {
-            let halo = Path::circle(Point::new(cx, bounds.height * 0.5), 10.0);
+            let draw_cx = cx.clamp(halo_r.min(bounds.width * 0.5), (bounds.width - halo_r).max(halo_r.min(bounds.width * 0.5)));
+            let kx = if ratio <= 0.001 {
+                knob_r.min(bounds.width * 0.5)
+            } else {
+                draw_cx
+            };
+            let halo = Path::circle(Point::new(kx, bounds.height * 0.5), halo_r);
             frame.fill(
                 &halo,
                 Color {
@@ -214,7 +226,7 @@ impl<Message> canvas::Program<Message> for SeekBar<Message> {
                     ..self.accent
                 },
             );
-            let knob = Path::circle(Point::new(cx, bounds.height * 0.5), 6.0);
+            let knob = Path::circle(Point::new(kx, bounds.height * 0.5), knob_r);
             frame.fill(&knob, Color::WHITE);
             frame.stroke(
                 &knob,
@@ -236,14 +248,26 @@ impl<Message> canvas::Program<Message> for SeekBar<Message> {
                     let ms = (dur as f64 * hr as f64).round() as u64;
                     let label = format_duration_ms(ms);
                     let pill_w = (label.len() as f32 * 6.8 + 12.0).max(40.0);
-                    let pill_h = 18.0;
-                    let px = (bounds.width * hr - pill_w * 0.5)
-                        .clamp(0.0, (bounds.width - pill_w).max(0.0));
-                    let py = (y - pill_h - 6.0).max(-pill_h - 2.0);
+                    let pill_h = 16.0_f32.min((bounds.height - 2.0).max(12.0));
+                    let hx = bounds.width * hr;
+                    let (px, py) = if y >= pill_h + 4.0 {
+                        (
+                            (hx - pill_w * 0.5).clamp(0.0, (bounds.width - pill_w).max(0.0)),
+                            y - pill_h - 4.0,
+                        )
+                    } else {
+                        // Keep pill strictly inside narrow seekbars by placing it beside the cursor.
+                        let beside = if hx + 14.0 + pill_w <= bounds.width {
+                            hx + 14.0
+                        } else {
+                            (hx - 14.0 - pill_w).max(0.0)
+                        };
+                        (beside, ((bounds.height - pill_h) * 0.5).max(0.0))
+                    };
                     let pill = Path::rounded_rectangle(
                         Point::new(px, py),
                         Size::new(pill_w, pill_h),
-                        9.0.into(),
+                        (pill_h * 0.5).into(),
                     );
                     frame.fill(&pill, Color::from_rgba(0.08, 0.08, 0.11, 0.94));
                     frame.stroke(

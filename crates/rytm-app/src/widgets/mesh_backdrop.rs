@@ -81,8 +81,9 @@ struct CachedAura {
     handle: Handle,
 }
 
-static MESH_CACHE: OnceLock<Mutex<Option<CachedMesh>>> = OnceLock::new();
-static AURA_CACHE: OnceLock<Mutex<Option<CachedAura>>> = OnceLock::new();
+static MESH_CACHE: OnceLock<Mutex<Vec<CachedMesh>>> = OnceLock::new();
+static AURA_CACHE: OnceLock<Mutex<Vec<CachedAura>>> = OnceLock::new();
+const CACHE_CAPACITY: usize = 4;
 
 fn q8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
@@ -100,21 +101,29 @@ fn cached_mesh_handle(base: Color, phase: f32, intensity: f32, bass: f32) -> Han
         (bass * 16.0).round() as u8,
     );
 
-    let cache = MESH_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some(entry) = guard.as_ref() {
-            if entry.key == key {
-                return entry.handle.clone();
-            }
+    let cache = MESH_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(CACHE_CAPACITY)));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|e| e.key == key) {
+            let entry = guard.remove(pos);
+            let handle = entry.handle.clone();
+            guard.insert(0, entry);
+            return handle;
         }
     }
 
     let handle = render_mesh_texture(base, key.3 as f32 / 10.0, intensity, bass);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some(CachedMesh {
-            key,
-            handle: handle.clone(),
-        });
+        if let Some(pos) = guard.iter().position(|e| e.key == key) {
+            guard.remove(pos);
+        }
+        guard.insert(
+            0,
+            CachedMesh {
+                key,
+                handle: handle.clone(),
+            },
+        );
+        guard.truncate(CACHE_CAPACITY);
     }
     handle
 }
@@ -128,21 +137,29 @@ fn cached_aura_handle(color: Color, bass: f32, intensity: f32) -> Handle {
         (intensity * 20.0).round() as u8,
     );
 
-    let cache = AURA_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some(entry) = guard.as_ref() {
-            if entry.key == key {
-                return entry.handle.clone();
-            }
+    let cache = AURA_CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(CACHE_CAPACITY)));
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(pos) = guard.iter().position(|e| e.key == key) {
+            let entry = guard.remove(pos);
+            let handle = entry.handle.clone();
+            guard.insert(0, entry);
+            return handle;
         }
     }
 
     let handle = render_aura_texture(color, bass, intensity);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some(CachedAura {
-            key,
-            handle: handle.clone(),
-        });
+        if let Some(pos) = guard.iter().position(|e| e.key == key) {
+            guard.remove(pos);
+        }
+        guard.insert(
+            0,
+            CachedAura {
+                key,
+                handle: handle.clone(),
+            },
+        );
+        guard.truncate(CACHE_CAPACITY);
     }
     handle
 }
@@ -291,12 +308,20 @@ fn shift_hue(c: Color, deg: f32, sat_boost: f32, val_scale: f32) -> Color {
     };
     h = (h * 60.0 + deg).rem_euclid(360.0);
 
-    let s = if max < 1e-4 {
-        0.35
+    let in_sat = if max < 1e-4 { 0.0 } else { delta / max };
+    let is_neutral = max < 1e-4 || in_sat < 0.06;
+
+    let s = if is_neutral {
+        // Keep black/gray album covers neutral instead of shifting them into saturated red.
+        (in_sat * 0.5).clamp(0.0, 0.04)
     } else {
-        (delta / max * sat_boost).clamp(0.28, 0.92)
+        (in_sat * sat_boost).clamp(0.28, 0.92)
     };
-    let v = (max * val_scale).clamp(0.28, 0.95);
+    let v = if is_neutral {
+        (max * val_scale).clamp(0.16, 0.90)
+    } else {
+        (max * val_scale).clamp(0.28, 0.95)
+    };
 
     let sector = (h / 60.0).floor() as i32;
     let f = h / 60.0 - sector as f32;

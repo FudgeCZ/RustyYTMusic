@@ -12,9 +12,26 @@ use rytm_core::{LikeStatus, PlaylistSummary};
 pub fn view(app: &App) -> Element<'_, Message> {
     let pal = app.palette();
     let Some(pl) = &app.active_playlist else {
-        return container(text("Loading playlist...").size(14).color(TEXT_SECONDARY))
-            .padding(28)
-            .into();
+        return container(
+            column![
+                text("Loading playlist...").size(14).color(TEXT_SECONDARY),
+                text("If this takes too long, the playlist may be unavailable or offline.")
+                    .size(12)
+                    .color(TEXT_MUTED),
+                button(
+                    text("Go Back")
+                        .size(12)
+                        .font(theme::font_medium())
+                        .color(TEXT_PRIMARY),
+                )
+                .on_press(Message::NavBack)
+                .style(theme::pill_button_style(false, pal.accent))
+                .padding([6, 16]),
+            ]
+            .spacing(10),
+        )
+        .padding(28)
+        .into();
     };
 
     let thumb: Element<'_, Message> = pl
@@ -279,13 +296,18 @@ pub fn view(app: &App) -> Element<'_, Message> {
     .spacing(4);
 
     if filtered.is_empty() {
+        let empty_msg = if pl.tracks.is_empty() {
+            if pl.is_local {
+                "This playlist is empty. Right-click any song and choose Add to add tracks."
+            } else {
+                "No tracks found in this playlist."
+            }
+        } else {
+            crate::i18n::tr(app.settings.language).no_tracks_match
+        };
         rows_col = rows_col.push(
-            container(
-                text(crate::i18n::tr(app.settings.language).no_tracks_match)
-                    .size(13)
-                    .color(TEXT_MUTED),
-            )
-            .padding([16, 12]),
+            container(text(empty_msg).size(13).color(TEXT_MUTED))
+                .padding([16, 12]),
         );
     }
     for (idx, track) in filtered.iter().enumerate() {

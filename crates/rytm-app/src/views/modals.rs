@@ -2,8 +2,10 @@ use crate::app::App;
 use crate::icons;
 use crate::message::{ActivePopover, ContextMenuTarget, Message};
 use crate::theme::{self, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
+use crate::widgets::smooth_v;
 use iced::widget::{
-    button, column, container, mouse_area, row, rule, slider, space, text, text_input, toggler,
+    button, column, container, mouse_area, opaque, row, rule, scrollable, slider, space, text,
+    text_input, toggler,
 };
 use iced::{Alignment, Background, Color, Element, Length};
 use rytm_core::{EqSettings, LikeStatus};
@@ -11,23 +13,23 @@ use rytm_core::{EqSettings, LikeStatus};
 pub fn overlay_view(app: &App) -> Option<Element<'_, Message>> {
     let t = app.anim.eased_popover();
     let lift = (1.0 - t) * 26.0;
-    let backdrop_a = 0.58 * t.clamp(0.15, 1.0);
+    let backdrop_a = 0.58 * t.clamp(0.0, 1.0);
     let inner = if let Some(target) = &app.context_menu {
-        context_menu_overlay(app, target)
+        context_menu_overlay(app, target, backdrop_a)
     } else {
         match app.popover {
             ActivePopover::None => return None,
-            ActivePopover::AudioDsp => audio_dsp_popover(app),
-            ActivePopover::SleepTimer => sleep_timer_popover(app),
-            ActivePopover::AuthModal => auth_modal(app),
-            ActivePopover::CreateLocalPlaylist => create_local_playlist_modal(app),
-            ActivePopover::FfmpegMissing => ffmpeg_missing_modal(app),
+            ActivePopover::AudioDsp => audio_dsp_popover(app, backdrop_a),
+            ActivePopover::SleepTimer => sleep_timer_popover(app, backdrop_a),
+            ActivePopover::AuthModal => auth_modal(app, backdrop_a),
+            ActivePopover::CreateLocalPlaylist => create_local_playlist_modal(app, backdrop_a),
+            ActivePopover::FfmpegMissing => ffmpeg_missing_modal(app, backdrop_a),
         }
     };
     // Keep `backdrop` covering 100% of the window at all times (move `lift` inside)
     // and wrap in `opaque` so clicks/scrolls never leak through to the page underneath.
     Some(
-        iced::widget::opaque(
+        opaque(
             container(
                 column![
                     space::vertical().height(Length::Fixed(lift.max(0.0))),
@@ -37,11 +39,7 @@ pub fn overlay_view(app: &App) -> Option<Element<'_, Message>> {
                 .height(Length::Fill),
             )
             .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, backdrop_a * 0.28))),
-                ..Default::default()
-            }),
+            .height(Length::Fill),
         )
         .into(),
     )
@@ -63,15 +61,20 @@ fn modal_close_btn<'a>(msg: Message) -> Element<'a, Message> {
     .into()
 }
 
-fn backdrop<'a>(inner: Element<'a, Message>, dismiss: Message) -> Element<'a, Message> {
+fn backdrop<'a>(
+    inner: Element<'a, Message>,
+    dismiss: Message,
+    backdrop_a: f32,
+) -> Element<'a, Message> {
     mouse_area(
         container(inner)
             .width(Length::Fill)
             .height(Length::Fill)
+            .padding([16, 16])
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, 0.58))),
+            .style(move |_| container::Style {
+                background: Some(Background::Color(Color::from_rgba(0.0, 0.0, 0.0, backdrop_a))),
                 ..Default::default()
             }),
     )
@@ -79,7 +82,11 @@ fn backdrop<'a>(inner: Element<'a, Message>, dismiss: Message) -> Element<'a, Me
     .into()
 }
 
-fn context_menu_overlay<'a>(app: &'a App, target: &'a ContextMenuTarget) -> Element<'a, Message> {
+fn context_menu_overlay<'a>(
+    app: &'a App,
+    target: &'a ContextMenuTarget,
+    backdrop_a: f32,
+) -> Element<'a, Message> {
     let pal = app.palette();
     let item_btn = |icon_el: iced::widget::Svg<'a, iced::Theme>, label: String, msg: Message| {
         button(
@@ -210,11 +217,13 @@ fn context_menu_overlay<'a>(app: &'a App, target: &'a ContextMenuTarget) -> Elem
             menu = menu
                 .push(
                     container(
-                        text(pl.title.as_str())
+                        text(theme::truncate_ellipsis(&pl.title, 34))
                             .size(13)
+                            .wrapping(text::Wrapping::None)
                             .font(theme::font_semibold())
                             .color(TEXT_PRIMARY),
                     )
+                    .clip(true)
                     .padding([6, 12]),
                 )
                 .push(rule::horizontal(1).style(theme::hairline_rule_style))
@@ -235,13 +244,28 @@ fn context_menu_overlay<'a>(app: &'a App, target: &'a ContextMenuTarget) -> Elem
         }
     }
 
-    let card = mouse_area(container(menu).style(theme::popover_style).padding(8))
-        .on_press(Message::DismissToast);
+    let card = opaque(
+        container(
+            smooth_v(
+                scrollable(menu)
+                    .style(theme::subtle_scrollable_style)
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(4)
+                            .scroller_width(4)
+                            .margin(2),
+                    )),
+            ),
+        )
+        .max_height(520.0)
+        .style(theme::popover_style)
+        .padding(8),
+    );
 
-    backdrop(card.into(), Message::CloseContextMenu)
+    backdrop(card.into(), Message::CloseContextMenu, backdrop_a)
 }
 
-fn audio_dsp_popover(app: &App) -> Element<'_, Message> {
+fn audio_dsp_popover(app: &App, backdrop_a: f32) -> Element<'_, Message> {
     let pal = app.palette();
     let s = &app.settings;
     let eq_accent = if s.eq.enabled {
@@ -302,67 +326,78 @@ fn audio_dsp_popover(app: &App) -> Element<'_, Message> {
         );
     }
 
-    let card = mouse_area(
+    let dsp_body = column![
+        row![
+            icons::sliders(16.0, pal.accent),
+            text("Audio DSP & Equalizer")
+                .size(16.5)
+                .font(theme::font_bold())
+                .color(TEXT_PRIMARY),
+            space::horizontal(),
+            modal_close_btn(Message::SetPopover(ActivePopover::None)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        row![
+            text("Enable 5-Band EQ").size(13).color(TEXT_SECONDARY),
+            space::horizontal(),
+            toggler(s.eq.enabled)
+                .on_toggle(Message::ToggleEq)
+                .style(theme::accent_toggler_style(pal.accent)),
+        ]
+        .align_y(Alignment::Center),
+        presets,
+        bands,
+        rule::horizontal(1).style(theme::hairline_rule_style),
+        speed_row,
+        row![
+            text("Crossfade").size(12).color(TEXT_SECONDARY).width(Length::Fixed(64.0)),
+            slider(0u8..=12u8, s.crossfade_secs, Message::SetCrossfade)
+                .style(theme::accent_slider_style(pal.accent))
+                .width(Length::Fill),
+            text(format!("{} s", s.crossfade_secs))
+                .size(11)
+                .font(theme::font_medium())
+                .align_x(Alignment::End)
+                .color(TEXT_PRIMARY)
+                .width(Length::Fixed(54.0)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        row![
+            text("Loudness Normalization").size(12).color(TEXT_SECONDARY),
+            space::horizontal(),
+            toggler(s.normalize_loudness)
+                .on_toggle(Message::ToggleNormalize)
+                .style(theme::accent_toggler_style(pal.accent)),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(13)
+    .width(Length::Fixed(460.0));
+
+    let card = opaque(
         container(
-            column![
-                row![
-                    icons::sliders(16.0, pal.accent),
-                    text("Audio DSP & Equalizer")
-                        .size(16.5)
-                        .font(theme::font_bold())
-                        .color(TEXT_PRIMARY),
-                    space::horizontal(),
-                    modal_close_btn(Message::SetPopover(ActivePopover::None)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                row![
-                    text("Enable 5-Band EQ").size(13).color(TEXT_SECONDARY),
-                    space::horizontal(),
-                    toggler(s.eq.enabled)
-                        .on_toggle(Message::ToggleEq)
-                        .style(theme::accent_toggler_style(pal.accent)),
-                ]
-                .align_y(Alignment::Center),
-                presets,
-                bands,
-                rule::horizontal(1).style(theme::hairline_rule_style),
-                speed_row,
-                row![
-                    text("Crossfade").size(12).color(TEXT_SECONDARY).width(Length::Fixed(64.0)),
-                    slider(0u8..=12u8, s.crossfade_secs, Message::SetCrossfade)
-                        .style(theme::accent_slider_style(pal.accent))
-                        .width(Length::Fill),
-                    text(format!("{} s", s.crossfade_secs))
-                        .size(11)
-                        .font(theme::font_medium())
-                        .align_x(Alignment::End)
-                        .color(TEXT_PRIMARY)
-                        .width(Length::Fixed(54.0)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                row![
-                    text("Loudness Normalization").size(12).color(TEXT_SECONDARY),
-                    space::horizontal(),
-                    toggler(s.normalize_loudness)
-                        .on_toggle(Message::ToggleNormalize)
-                        .style(theme::accent_toggler_style(pal.accent)),
-                ]
-                .align_y(Alignment::Center),
-            ]
-            .spacing(13)
-            .width(Length::Fixed(460.0)),
+            smooth_v(
+                scrollable(dsp_body)
+                    .style(theme::subtle_scrollable_style)
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(4)
+                            .scroller_width(4)
+                            .margin(2),
+                    )),
+            ),
         )
+        .max_height(540.0)
         .style(theme::popover_style)
         .padding(20),
-    )
-    .on_press(Message::DismissToast);
+    );
 
-    backdrop(card.into(), Message::SetPopover(ActivePopover::None))
+    backdrop(card.into(), Message::SetPopover(ActivePopover::None), backdrop_a)
 }
 
-fn sleep_timer_popover(app: &App) -> Element<'_, Message> {
+fn sleep_timer_popover(app: &App, backdrop_a: f32) -> Element<'_, Message> {
     let pal = app.palette();
     let is_active = app.sleep_timer_remaining_label().is_some();
     let opts = [
@@ -427,104 +462,115 @@ fn sleep_timer_popover(app: &App) -> Element<'_, Message> {
             .width(Length::Fill),
         );
 
-    let card = mouse_area(container(col).style(theme::popover_style).padding(18))
-        .on_press(Message::DismissToast);
-    backdrop(card.into(), Message::SetPopover(ActivePopover::None))
+    let card = opaque(container(col).style(theme::popover_style).padding(18));
+    backdrop(card.into(), Message::SetPopover(ActivePopover::None), backdrop_a)
 }
 
-fn auth_modal(app: &App) -> Element<'_, Message> {
+fn auth_modal(app: &App, backdrop_a: f32) -> Element<'_, Message> {
     let pal = app.palette();
     let has_cookie = !app.manual_cookie_input.trim().is_empty();
-    let card = mouse_area(
-        container(
-            column![
-                row![
-                    icons::yt_music_logo(22.0),
-                    text("YouTube Music Account")
-                        .size(18)
-                        .font(theme::font_bold())
-                        .color(TEXT_PRIMARY),
-                    space::horizontal(),
-                    modal_close_btn(Message::SetPopover(ActivePopover::None)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                text("Sign in for personalized Home, Library, Liked Songs, and Playlists. Cookies are encrypted via Windows DPAPI and stay strictly on your PC.")
-                    .size(12)
-                    .color(TEXT_SECONDARY),
-                button(
-                    row![
-                        icons::user(15.0, TEXT_PRIMARY),
-                        text("Sign in with Google (WebView2 Popup)")
-                            .size(13)
-                            .font(theme::font_medium()),
-                    ]
-                    .spacing(9)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::StartGoogleSignIn)
-                .style(theme::pill_button_style(true, pal.accent))
-                .padding([10, 16])
-                .width(Length::Fill),
-                button(
-                    row![
-                        icons::download(15.0, TEXT_PRIMARY),
-                        text("Import from YouTube Music Desktop App")
-                            .size(13)
-                            .font(theme::font_medium())
-                            .color(TEXT_PRIMARY),
-                    ]
-                    .spacing(9)
-                    .align_y(Alignment::Center),
-                )
-                .on_press(Message::ImportYtmDesktopCookies)
-                .style(theme::secondary_button_style)
-                .padding([9, 16])
-                .width(Length::Fill),
-                rule::horizontal(1).style(theme::hairline_rule_style),
-                text("Or paste Cookie header string (must contain SAPISID & SID):")
-                    .size(11)
-                    .color(TEXT_MUTED),
-                text_input("SID=...; SAPISID=...;", &app.manual_cookie_input)
-                    .on_input(Message::ManualCookieInputChanged)
-                    .secure(true)
-                    .style(theme::search_input_style)
-                    .padding([8, 14])
-                    .size(12),
-                row![
-                    if app.account.signed_in {
-                        button(text("Sign Out").size(12).font(theme::font_medium()).color(TEXT_SECONDARY))
-                            .on_press(Message::SignOut)
-                            .style(theme::ghost_button_style)
-                            .padding([6, 12])
-                    } else {
-                        button(text("Stay Anonymous").size(12).font(theme::font_medium()).color(TEXT_SECONDARY))
-                            .on_press(Message::SetPopover(ActivePopover::None))
-                            .style(theme::ghost_button_style)
-                            .padding([6, 12])
-                    },
-                    space::horizontal(),
-                    button(text("Save Cookie").size(12).font(theme::font_medium()))
-                        .on_press(Message::SaveManualCookie)
-                        .style(theme::pill_button_style(has_cookie, pal.accent))
-                        .padding([7, 16]),
-                ]
-                .align_y(Alignment::Center),
+    let auth_body = column![
+        row![
+            icons::yt_music_logo(22.0),
+            text("YouTube Music Account")
+                .size(18)
+                .font(theme::font_bold())
+                .color(TEXT_PRIMARY),
+            space::horizontal(),
+            modal_close_btn(Message::SetPopover(ActivePopover::None)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+        text("Sign in for personalized Home, Library, Liked Songs, and Playlists. Cookies are encrypted via Windows DPAPI and stay strictly on your PC.")
+            .size(12)
+            .color(TEXT_SECONDARY),
+        button(
+            row![
+                icons::user(15.0, TEXT_PRIMARY),
+                text("Sign in with Google (WebView2 Popup)")
+                    .size(13)
+                    .font(theme::font_medium()),
             ]
-            .spacing(12)
-            .width(Length::Fixed(470.0)),
+            .spacing(9)
+            .align_y(Alignment::Center),
         )
+        .on_press(Message::StartGoogleSignIn)
+        .style(theme::pill_button_style(true, pal.accent))
+        .padding([10, 16])
+        .width(Length::Fill),
+        button(
+            row![
+                icons::download(15.0, TEXT_PRIMARY),
+                text("Import from YouTube Music Desktop App")
+                    .size(13)
+                    .font(theme::font_medium())
+                    .color(TEXT_PRIMARY),
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center),
+        )
+        .on_press(Message::ImportYtmDesktopCookies)
+        .style(theme::secondary_button_style)
+        .padding([9, 16])
+        .width(Length::Fill),
+        rule::horizontal(1).style(theme::hairline_rule_style),
+        text("Or paste Cookie header string (must contain SAPISID & SID):")
+            .size(11)
+            .color(TEXT_MUTED),
+        text_input("SID=...; SAPISID=...;", &app.manual_cookie_input)
+            .on_input(Message::ManualCookieInputChanged)
+            .secure(true)
+            .style(theme::search_input_style)
+            .padding([8, 14])
+            .size(12),
+        row![
+            if app.account.signed_in {
+                button(text("Sign Out").size(12).font(theme::font_medium()).color(TEXT_SECONDARY))
+                    .on_press(Message::SignOut)
+                    .style(theme::ghost_button_style)
+                    .padding([6, 12])
+            } else {
+                button(text("Stay Anonymous").size(12).font(theme::font_medium()).color(TEXT_SECONDARY))
+                    .on_press(Message::SetPopover(ActivePopover::None))
+                    .style(theme::ghost_button_style)
+                    .padding([6, 12])
+            },
+            space::horizontal(),
+            button(text("Save Cookie").size(12).font(theme::font_medium()))
+                .on_press(Message::SaveManualCookie)
+                .style(theme::pill_button_style(has_cookie, pal.accent))
+                .padding([7, 16]),
+        ]
+        .align_y(Alignment::Center),
+    ]
+    .spacing(12)
+    .width(Length::Fixed(470.0));
+
+    let card = opaque(
+        container(
+            smooth_v(
+                scrollable(auth_body)
+                    .style(theme::subtle_scrollable_style)
+                    .direction(scrollable::Direction::Vertical(
+                        scrollable::Scrollbar::new()
+                            .width(4)
+                            .scroller_width(4)
+                            .margin(2),
+                    )),
+            ),
+        )
+        .max_height(540.0)
         .style(theme::popover_style)
         .padding(22),
-    )
-    .on_press(Message::DismissToast);
+    );
 
-    backdrop(card.into(), Message::SetPopover(ActivePopover::None))
+    backdrop(card.into(), Message::SetPopover(ActivePopover::None), backdrop_a)
 }
 
-fn create_local_playlist_modal(app: &App) -> Element<'_, Message> {
+fn create_local_playlist_modal(app: &App, backdrop_a: f32) -> Element<'_, Message> {
     let pal = app.palette();
-    let card = mouse_area(
+    let has_title = !app.new_playlist_title.trim().is_empty();
+    let card = opaque(
         container(
             column![
                 row![
@@ -552,7 +598,7 @@ fn create_local_playlist_modal(app: &App) -> Element<'_, Message> {
                         .padding([6, 12]),
                     button(text("Create").size(12).font(theme::font_medium()))
                         .on_press(Message::CreateLocalPlaylistSubmit)
-                        .style(theme::pill_button_style(true, pal.accent))
+                        .style(theme::pill_button_style(has_title, pal.accent))
                         .padding([6, 18]),
                 ]
                 .spacing(8),
@@ -562,13 +608,12 @@ fn create_local_playlist_modal(app: &App) -> Element<'_, Message> {
         )
         .style(theme::popover_style)
         .padding(20),
-    )
-    .on_press(Message::DismissToast);
+    );
 
-    backdrop(card.into(), Message::SetPopover(ActivePopover::None))
+    backdrop(card.into(), Message::SetPopover(ActivePopover::None), backdrop_a)
 }
 
-fn ffmpeg_missing_modal(app: &App) -> Element<'_, Message> {
+fn ffmpeg_missing_modal(app: &App, backdrop_a: f32) -> Element<'_, Message> {
     let pal = app.palette();
     let dismiss = Message::SetPopover(ActivePopover::None);
 
@@ -687,7 +732,7 @@ fn ffmpeg_missing_modal(app: &App) -> Element<'_, Message> {
         col.into()
     };
 
-    let card = mouse_area(
+    let card = opaque(
         container(
             column![
                 row![
@@ -708,8 +753,7 @@ fn ffmpeg_missing_modal(app: &App) -> Element<'_, Message> {
         )
         .style(theme::popover_style)
         .padding(22),
-    )
-    .on_press(Message::DismissToast);
+    );
 
-    backdrop(card.into(), dismiss)
+    backdrop(card.into(), dismiss, backdrop_a)
 }

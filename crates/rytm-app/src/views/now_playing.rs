@@ -40,14 +40,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let zen_btn = button(
         row![
             icons::expand(14.0, TEXT_PRIMARY),
-            text(if app.settings.language == rytm_core::AppLanguage::Czech {
-                "Zen"
-            } else {
-                "Zen"
-            })
-            .size(11.5)
-            .font(theme::font_medium())
-            .color(TEXT_PRIMARY),
+            text("Zen")
+                .size(11.5)
+                .font(theme::font_medium())
+                .color(TEXT_PRIMARY),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -160,21 +156,14 @@ pub fn view(app: &App) -> Element<'_, Message> {
             ..Default::default()
         });
 
-        let (frame_w, frame_h) = if is_video && app.video_frame.is_some() {
-            (576.0_f32, 324.0_f32)
-        } else {
-            (420.0_f32, 420.0_f32)
-        };
-        let stage_content_w = if is_video && app.video_frame.is_some() {
-            frame_w
-        } else {
-            420.0
-        };
+        let has_live_video = is_video && app.video_frame.is_some();
+        let stage_max_w = if has_live_video { 576.0_f32 } else { 420.0_f32 };
+        let stage_max_h = if has_live_video { 324.0_f32 } else { 420.0_f32 };
         let art_widget: Element<'_, Message> = if is_video {
             if let Some(vf) = &app.video_frame {
                 image(vf.clone())
-                    .width(frame_w)
-                    .height(frame_h)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
                     .border_radius(pal.art_radius.max(12.0))
                     .content_fit(ContentFit::Contain)
                     .into()
@@ -185,16 +174,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     .and_then(|u| app.art_cache.get(u))
                     .map(|h| {
                         image(h.clone())
-                            .width(frame_w)
-                            .height(frame_h)
+                            .width(Length::Fill)
+                            .height(Length::Fill)
                             .border_radius(pal.art_radius.max(10.0))
-                            .content_fit(ContentFit::Cover)
+                            .content_fit(ContentFit::Contain)
                             .into()
                     })
                     .unwrap_or_else(|| {
-                        container(icons::disc(92.0, Color::from_rgba(1.0, 1.0, 1.0, 0.25)))
-                            .width(frame_w)
-                            .height(frame_h)
+                        container(icons::disc(72.0, Color::from_rgba(1.0, 1.0, 1.0, 0.25)))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
                             .align_x(Alignment::Center)
                             .align_y(Alignment::Center)
                             .style(theme::art_placeholder_style)
@@ -221,13 +210,13 @@ pub fn view(app: &App) -> Element<'_, Message> {
                                 ..Default::default()
                             }),
                         )
-                        .width(frame_w)
-                        .height(frame_h)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
                         .align_x(Alignment::Center)
                         .align_y(Alignment::Center),
                     ]
-                    .width(frame_w)
-                    .height(frame_h)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
                     .into()
                 } else {
                     bg_thumb
@@ -240,16 +229,16 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .and_then(|u| app.art_cache.get(u))
                 .map(|h| {
                     image(h.clone())
-                        .width(frame_w)
-                        .height(frame_h)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
                         .border_radius(pal.art_radius.max(10.0))
-                        .content_fit(ContentFit::Cover)
+                        .content_fit(ContentFit::Contain)
                         .into()
                 })
                 .unwrap_or_else(|| {
-                    container(icons::disc(92.0, Color::from_rgba(1.0, 1.0, 1.0, 0.25)))
-                        .width(frame_w)
-                        .height(frame_h)
+                    container(icons::disc(72.0, Color::from_rgba(1.0, 1.0, 1.0, 0.25)))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
                         .align_x(Alignment::Center)
                         .align_y(Alignment::Center)
                         .style(theme::art_placeholder_style)
@@ -257,104 +246,114 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 })
         };
 
-        // Clean crisp frame with optional live bass-reactive aura glow behind the cover
-        let art_frame = container(art_widget).style(move |_| container::Style {
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
-                width: 1.0,
-                radius: Radius::from(pal.art_radius.max(10.0)),
-            },
-            ..Default::default()
-        });
+        // Responsive artwork/video stage: scales cleanly from 960x620 up to 1920x1080 without
+        // clipping or cropping video (`ContentFit::Contain`).
+        let art_frame = container(art_widget)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .max_width(stage_max_w)
+            .max_height(stage_max_h)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
 
         let art_stage: Element<'_, Message> = if app.settings.bass_reactive_glow_enabled {
-            let aura_w = frame_w + 80.0;
-            let aura_h = if is_video && app.video_frame.is_some() {
-                frame_h + 44.0
-            } else {
-                frame_h + 96.0
-            };
-            let aura_tex_size = frame_h + 96.0;
-            stack![
-                container(
-                    BassAura::new(
-                        pal.m3.primary,
-                        aura_tex_size,
-                        app.anim.bass_energy,
-                        app.settings.bass_reactive_intensity,
+            let aura_tex_size = if has_live_video { 320.0 } else { 300.0 };
+            container(
+                stack![
+                    container(
+                        BassAura::new(
+                            pal.m3.primary,
+                            aura_tex_size,
+                            app.anim.bass_energy,
+                            app.settings.bass_reactive_intensity,
+                        )
+                        .view(),
                     )
-                    .view(),
-                )
-                .width(aura_w)
-                .height(aura_h)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-                container(art_frame)
-                    .width(aura_w)
-                    .height(aura_h)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .clip(true)
                     .align_x(Alignment::Center)
                     .align_y(Alignment::Center),
-            ]
-            .width(aura_w)
-            .height(aura_h)
+                    container(art_frame)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding([8, 12])
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                ]
+                .width(Length::Fill)
+                .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
             .into()
         } else {
-            art_frame.into()
+            container(art_frame)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding([8, 12])
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .into()
         };
 
         let liked = track.like_status == LikeStatus::Liked;
         let heart_sz = 19.0 + (app.anim.like_pulse_t * std::f32::consts::PI).sin().max(0.0) * 5.0;
         let is_offline = app.is_track_offline(&track.video_id);
-        let meta_row = row![
-            column![
-                text(theme::truncate_ellipsis(&track.title, 34))
-                    .size(21)
-                    .wrapping(text::Wrapping::None)
-                    .font(theme::font_bold())
-                    .color(TEXT_PRIMARY),
-                text(theme::truncate_ellipsis(&track.artist_display(), 42))
-                    .size(13.5)
-                    .wrapping(text::Wrapping::None)
-                    .font(theme::font_medium())
-                    .color(Color::from_rgba(1.0, 1.0, 1.0, 0.74)),
+        let meta_row = container(
+            row![
+                column![
+                    text(theme::truncate_ellipsis(&track.title, 34))
+                        .size(19)
+                        .wrapping(text::Wrapping::None)
+                        .font(theme::font_bold())
+                        .color(TEXT_PRIMARY),
+                    text(theme::truncate_ellipsis(&track.artist_display(), 42))
+                        .size(13)
+                        .wrapping(text::Wrapping::None)
+                        .font(theme::font_medium())
+                        .color(Color::from_rgba(1.0, 1.0, 1.0, 0.74)),
+                ]
+                .spacing(2)
+                .clip(true)
+                .width(Length::Fill),
+                button(if liked {
+                    icons::heart_filled(heart_sz, pal.accent)
+                } else {
+                    icons::heart(heart_sz, TEXT_SECONDARY)
+                })
+                .on_press(Message::ToggleLike(track.clone()))
+                .style(theme::ghost_button_style)
+                .padding([6, 8]),
+                button(if is_offline {
+                    icons::check(18.0, SPOTIFY_GREEN)
+                } else {
+                    icons::download(18.0, TEXT_SECONDARY)
+                })
+                .on_press(Message::DownloadOffline(track.clone()))
+                .style(theme::ghost_button_style)
+                .padding([6, 8]),
             ]
-            .spacing(3)
-            .clip(true)
+            .align_y(Alignment::Center)
             .width(Length::Fill),
-            button(if liked {
-                icons::heart_filled(heart_sz, pal.accent)
-            } else {
-                icons::heart(heart_sz, TEXT_SECONDARY)
-            })
-            .on_press(Message::ToggleLike(track.clone()))
-            .style(theme::ghost_button_style)
-            .padding([6, 8]),
-            button(if is_offline {
-                icons::check(18.0, SPOTIFY_GREEN)
-            } else {
-                icons::download(18.0, TEXT_SECONDARY)
-            })
-            .on_press(Message::DownloadOffline(track.clone()))
-            .style(theme::ghost_button_style)
-            .padding([6, 8]),
-        ]
-        .align_y(Alignment::Center)
-        .width(Length::Fixed(stage_content_w));
+        )
+        .width(Length::Fill)
+        .max_width(stage_max_w)
+        .padding([0, 8]);
 
-        let track_lift = (1.0 - app.anim.eased_track_change()) * 20.0;
+        let track_lift = (1.0 - app.anim.eased_track_change()) * 16.0;
         let mut left_stack = column![
             space::vertical().height(Length::Fixed(track_lift)),
             song_video_pill,
             art_stage,
             meta_row
         ]
-            .spacing(if app.settings.bass_reactive_glow_enabled {
-                if is_video && app.video_frame.is_some() { 6 } else { 0 }
-            } else {
-                12
-            })
-            .align_x(Alignment::Center)
-            .width(Length::FillPortion(6));
+        .spacing(6)
+        .padding([0, 8])
+        .align_x(Alignment::Center)
+        .width(Length::FillPortion(6))
+        .height(Length::Fill);
 
         if app.settings.visualizer_bars_enabled {
             let is_playing = app.playback_state == PlaybackState::Playing;
@@ -362,24 +361,39 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 rytm_core::VisualizerColorMode::AppAccent => pal.accent,
                 _ => pal.m3.primary,
             };
+            let viz_h = app.settings.visualizer_height.clamp(20, 60) as f32;
             left_stack = left_stack.push(
-                SpectrumStrip::new(
-                    app.spectrum_bands,
-                    app.spectrum_peaks,
-                    viz_accent,
-                    is_playing,
-                    stage_content_w,
-                    app.settings.visualizer_height.clamp(20, 76) as f32,
+                container(
+                    SpectrumStrip::new(
+                        app.spectrum_bands,
+                        app.spectrum_peaks,
+                        viz_accent,
+                        is_playing,
+                        320.0,
+                        viz_h,
+                    )
+                    .with_config(
+                        app.settings.visualizer_style,
+                        app.settings.visualizer_color_mode,
+                        app.settings.visualizer_bar_count,
+                        app.settings.visualizer_sensitivity,
+                        app.settings.visualizer_peak_caps,
+                    )
+                    .view(),
                 )
-                .with_config(
-                    app.settings.visualizer_style,
-                    app.settings.visualizer_color_mode,
-                    app.settings.visualizer_bar_count,
-                    app.settings.visualizer_sensitivity,
-                    app.settings.visualizer_peak_caps,
-                )
-                .view(),
+                .width(Length::Fill)
+                .max_width(stage_max_w)
+                .clip(true)
+                .align_x(Alignment::Center)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 0.0,
+                    bottom: 8.0,
+                    left: 0.0,
+                }),
             );
+        } else {
+            left_stack = left_stack.push(space::vertical().height(8));
         }
 
         left_stack.into()
@@ -511,14 +525,15 @@ pub fn view(app: &App) -> Element<'_, Message> {
         container(left_col)
             .width(Length::FillPortion(6))
             .height(Length::Fill)
+            .clip(true)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center),
         container(right_col)
             .width(Length::FillPortion(5))
             .height(Length::Fill)
-            .padding([0, 28]),
+            .padding([0, 14]),
     ]
-    .spacing(12)
+    .spacing(8)
     .height(Length::Fill)
     .width(Length::Fill);
 
@@ -563,86 +578,76 @@ pub fn view(app: &App) -> Element<'_, Message> {
         space::horizontal().into()
     };
 
-    let sheet_content: Element<'_, Message> = if let Some(h) = blurred_handle {
-        container(
-            stack![
-                image(h)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .content_fit(ContentFit::Cover),
-                mesh_layer,
-                container(space::horizontal())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(scrim_bg),
-                        ..Default::default()
-                    }),
-                container(space::horizontal())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(
-                            0.0,
-                            0.0,
-                            0.0,
-                            ((1.0 - app.settings.backdrop_brightness.clamp(0.25, 1.0)) * 0.72)
-                                .clamp(0.0, 0.58),
-                        ))),
-                        ..Default::default()
-                    }),
-                foreground,
-                container(space::horizontal())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(0.04, 0.04, 0.06, fade_cover_a))),
-                        ..Default::default()
-                    }),
-            ]
+    // Constant 6-slot stack so blurred art arrival never remounts `foreground` or resets scroll.
+    let has_blurred = blurred_handle.is_some();
+    let bg_layer: Element<'_, Message> = if let Some(h) = blurred_handle {
+        image(h)
             .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true)
-        .style(|_| container::Style {
-            border: Border {
-                radius: Radius::from(12.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .into()
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover)
+            .into()
     } else {
-        container(
-            stack![
-                mesh_layer,
-                foreground,
-                container(space::horizontal())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba(0.04, 0.04, 0.06, fade_cover_a))),
-                        ..Default::default()
-                    }),
-            ]
+        container(space::horizontal())
             .width(Length::Fill)
-            .height(Length::Fill),
-        )
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(bg),
+                ..Default::default()
+            })
+            .into()
+    };
+
+    let scrim_layer = container(space::horizontal())
         .width(Length::Fill)
         .height(Length::Fill)
-        .clip(true)
         .style(move |_| container::Style {
-            background: Some(bg),
-            border: Border {
-                radius: Radius::from(12.0),
-                ..Default::default()
-            },
+            background: has_blurred.then_some(scrim_bg),
             ..Default::default()
-        })
-        .into()
-    };
+        });
+
+    let brightness_layer = container(space::horizontal())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: has_blurred.then_some(Background::Color(Color::from_rgba(
+                0.0,
+                0.0,
+                0.0,
+                ((1.0 - app.settings.backdrop_brightness.clamp(0.25, 1.0)) * 0.72)
+                    .clamp(0.0, 0.58),
+            ))),
+            ..Default::default()
+        });
+
+    let sheet_content: Element<'_, Message> = container(
+        stack![
+            bg_layer,
+            mesh_layer,
+            scrim_layer,
+            brightness_layer,
+            foreground,
+            container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(0.04, 0.04, 0.06, fade_cover_a))),
+                    ..Default::default()
+                }),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .clip(true)
+    .style(|_| container::Style {
+        border: Border {
+            radius: Radius::from(12.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .into();
 
     // `top_offset` is already applied inside `foreground`; return `sheet_content` directly
     // to avoid double-sliding and widget-tree identity swaps.
@@ -1085,39 +1090,44 @@ fn lyrics_tab(app: &App) -> Element<'_, Message> {
 
     let offset_total = app.lyrics_offset_ms + app.settings.lyrics_global_offset_ms;
     let source_hdr = row![
-        text(
-            app.current_lyrics
-                .as_ref()
-                .map(|l| l.source.label())
-                .unwrap_or(if app.lyrics_loading { "Loading..." } else { s.lyrics })
+        container(
+            text(theme::truncate_ellipsis(
+                app.current_lyrics
+                    .as_ref()
+                    .map(|l| l.source.label())
+                    .unwrap_or(if app.lyrics_loading { "Loading..." } else { s.lyrics }),
+                18,
+            ))
+            .size(11)
+            .wrapping(text::Wrapping::None)
+            .font(theme::font_medium())
+            .color(Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, 0.72)),
         )
-        .size(11.5)
-        .font(theme::font_medium())
-        .color(Color::from_rgba(m3_on_pc.r, m3_on_pc.g, m3_on_pc.b, 0.72)),
-        space::horizontal(),
+        .width(Length::Fill)
+        .clip(true),
         container(
             row![
-                text(format!("Sync {:+.2}s", offset_total as f32 / 1000.0))
-                    .size(11)
+                text(format!("{:+.2}s", offset_total as f32 / 1000.0))
+                    .size(10.5)
                     .font(theme::font_medium())
                     .color(m3_on_pc),
-                button(text("−0.25").size(11).font(theme::font_medium()).color(TEXT_PRIMARY))
+                button(text("−").size(11).font(theme::font_bold()).color(TEXT_PRIMARY))
                     .on_press(Message::AdjustLyricsOffset(-250))
                     .style(theme::ghost_button_style)
-                    .padding([3, 7]),
-                button(text("Reset").size(11).font(theme::font_medium()).color(TEXT_PRIMARY))
+                    .padding([2, 6]),
+                button(text("0").size(10.5).font(theme::font_medium()).color(TEXT_PRIMARY))
                     .on_press(Message::ResetLyricsOffset)
                     .style(theme::ghost_button_style)
-                    .padding([3, 7]),
-                button(text("+0.25").size(11).font(theme::font_medium()).color(TEXT_PRIMARY))
+                    .padding([2, 6]),
+                button(text("+").size(11).font(theme::font_bold()).color(TEXT_PRIMARY))
                     .on_press(Message::AdjustLyricsOffset(250))
                     .style(theme::ghost_button_style)
-                    .padding([3, 7]),
+                    .padding([2, 6]),
             ]
-            .spacing(2)
+            .spacing(1)
             .align_y(Alignment::Center),
         )
-        .padding([3, 8])
+        .padding([2, 6])
         .style(move |_| container::Style {
             background: Some(Background::Color(Color::from_rgba(
                 m3_sc.r, m3_sc.g, m3_sc.b, 0.52,
@@ -1130,8 +1140,9 @@ fn lyrics_tab(app: &App) -> Element<'_, Message> {
             ..Default::default()
         }),
     ]
+    .spacing(6)
     .align_y(Alignment::Center)
-    .padding([4, 6]);
+    .padding([4, 4]);
 
     // True half-viewport spacer so FIRST and LAST lyric lines can sit DEAD-CENTER vertically!
     let half_vp = (app.lyrics_viewport_h * 0.5).max(200.0);
@@ -1312,9 +1323,12 @@ fn related_tab(app: &App) -> Element<'_, Message> {
     let m3_pc = pal.m3.primary_container;
     let m3_on_pc = pal.m3.on_primary_container;
 
-    // Prefer real YouTube Music MPTRt_* related recommendations; fall back to context_queue
+    // Prefer real YouTube Music MPTRt_* related recommendations; show loading state instead of
+    // misleading reversed context_queue while related tracks are still fetching.
     let items: Vec<Track> = if !app.related_tracks.is_empty() {
         app.related_tracks.clone()
+    } else if app.related_loading {
+        Vec::new()
     } else {
         app.queue
             .context_queue
@@ -1622,10 +1636,10 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
         exit_btn,
     ]
     .align_y(Alignment::Center)
-    .padding([14, 26])
+    .padding([10, 22])
     .width(Length::Fill);
 
-    // Center cover / live video + bass aura
+    // Center cover / live video + bass aura (compact sizing so 960x620 fits without clipping)
     let zen_is_video = app
         .queue
         .current
@@ -1634,17 +1648,13 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
         .unwrap_or(false)
         && app.video_frame.is_some();
     let (art_w, art_h) = if zen_is_video {
-        (560.0_f32, 315.0_f32)
+        (460.0_f32, 240.0_f32)
     } else {
-        (248.0_f32, 248.0_f32)
+        (196.0_f32, 196.0_f32)
     };
-    let aura_w = art_w + 56.0;
-    let aura_h = if zen_is_video {
-        art_h + 28.0
-    } else {
-        art_h + 96.0
-    };
-    let aura_tex_size = art_h + 96.0;
+    let aura_w = art_w + 44.0;
+    let aura_h = art_h + 36.0;
+    let aura_tex_size = art_h + 44.0;
     let art_content: Element<'_, Message> = if zen_is_video {
         if let Some(vf) = &app.video_frame {
             image(vf.clone())
@@ -1666,12 +1676,12 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
                 image(h.clone())
                     .width(art_w)
                     .height(art_h)
-                    .border_radius(18.0)
+                    .border_radius(16.0)
                     .content_fit(ContentFit::Cover)
                     .into()
             })
             .unwrap_or_else(|| {
-                container(icons::disc(72.0, Color::from_rgba(1.0, 1.0, 1.0, 0.22)))
+                container(icons::disc(60.0, Color::from_rgba(1.0, 1.0, 1.0, 0.22)))
                     .width(art_w)
                     .height(art_h)
                     .align_x(Alignment::Center)
@@ -1745,11 +1755,11 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
         };
 
         let ease = app.anim.eased_lyric_transition();
-        let glide_y = (1.0 - ease) * 18.0;
+        let glide_y = (1.0 - ease) * 14.0;
         let prev_alpha = (1.0 - ease) * 0.42 + 0.34;
-        let prev_size = 22.0 - ease * 4.0;
+        let prev_size = 18.0 - ease * 3.0;
         let active_alpha = 0.48 + ease * 0.52;
-        let active_size = 30.0 + ease * 8.0;
+        let active_size = 24.0 + ease * 6.0;
         let glow_alpha = if app.settings.lyrics_glow_enabled {
             0.03 + ease * 0.12
         } else {
@@ -1772,7 +1782,7 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
                         .align_x(Alignment::Center)
                         .color(Color::from_rgba(1.0, 1.0, 1.0, active_alpha)),
                 )
-                .padding([10, 26])
+                .padding([6, 20])
                 .style(move |_| container::Style {
                     background: Some(Background::Color(Color::from_rgba(
                         pal.m3.primary.r,
@@ -1781,22 +1791,23 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
                         glow_alpha,
                     ))),
                     border: Border {
-                        radius: Radius::from(18.0),
+                        radius: Radius::from(16.0),
                         ..Default::default()
                     },
                     ..Default::default()
                 }),
                 text(if next_line.is_empty() { " ".to_string() } else { next_line })
-                    .size(19.5)
+                    .size(16.5)
                     .font(theme::font_medium())
                     .align_x(Alignment::Center)
                     .color(Color::from_rgba(1.0, 1.0, 1.0, next_alpha)),
             ]
-            .spacing(12)
-            .max_width(880.0)
+            .spacing(6)
+            .max_width(820.0)
             .align_x(Alignment::Center),
         )
-        .height(Length::Fixed(192.0))
+        .height(Length::Fixed(138.0))
+        .clip(true)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
         .into()
@@ -1826,42 +1837,53 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
         _ => pal.m3.primary,
     };
     let viz_el: Element<'_, Message> = if app.settings.visualizer_bars_enabled {
-        SpectrumStrip::new(
-            app.spectrum_bands,
-            app.spectrum_peaks,
-            viz_accent,
-            is_playing,
-            640.0,
-            (app.settings.visualizer_height.clamp(28, 72) + 12) as f32,
+        container(
+            SpectrumStrip::new(
+                app.spectrum_bands,
+                app.spectrum_peaks,
+                viz_accent,
+                is_playing,
+                480.0,
+                app.settings.visualizer_height.clamp(24, 52) as f32,
+            )
+            .with_config(
+                app.settings.visualizer_style,
+                app.settings.visualizer_color_mode,
+                app.settings.visualizer_bar_count.max(24),
+                app.settings.visualizer_sensitivity,
+                app.settings.visualizer_peak_caps,
+            )
+            .view(),
         )
-        .with_config(
-            app.settings.visualizer_style,
-            app.settings.visualizer_color_mode,
-            app.settings.visualizer_bar_count.max(24),
-            app.settings.visualizer_sensitivity,
-            app.settings.visualizer_peak_caps,
-        )
-        .view()
+        .width(Length::Fill)
+        .max_width(520.0)
+        .clip(true)
+        .align_x(Alignment::Center)
+        .into()
     } else {
-        space::vertical().height(16).into()
+        space::vertical().height(10).into()
     };
 
     let progress = (app.position_ms as f32 / app.duration_ms.max(1) as f32).clamp(0.0, 1.0);
-    let seek = row![
-        text(format_duration_ms(app.position_ms))
-            .size(11.5)
-            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.65)),
-        crate::widgets::SeekBar::new(progress, pal.m3.primary, 14.0, Message::SeekRatio)
-            .with_duration(if app.settings.show_seekbar_tooltip { app.duration_ms } else { 0 })
-            .with_buffered(app.anim.buffer_display_ratio, app.anim.phase, is_playing)
-            .view(),
-        text(format_duration_ms(app.duration_ms))
-            .size(11.5)
-            .color(Color::from_rgba(1.0, 1.0, 1.0, 0.65)),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center)
-    .width(Length::Fixed(520.0));
+    let seek = container(
+        row![
+            text(format_duration_ms(app.position_ms))
+                .size(11.5)
+                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.65)),
+            crate::widgets::SeekBar::new(progress, pal.m3.primary, 14.0, Message::SeekRatio)
+                .with_duration(if app.settings.show_seekbar_tooltip { app.duration_ms } else { 0 })
+                .with_buffered(app.anim.buffer_display_ratio, app.anim.phase, is_playing)
+                .view(),
+            text(format_duration_ms(app.duration_ms))
+                .size(11.5)
+                .color(Color::from_rgba(1.0, 1.0, 1.0, 0.65)),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .max_width(520.0);
 
     let play_icon = if is_playing {
         icons::pause(22.0, Color::from_rgb(0.05, 0.05, 0.06))
@@ -1910,36 +1932,41 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
         hero_art,
         column![
             text(title)
-                .size(24)
+                .size(21)
                 .font(theme::font_bold())
                 .align_x(Alignment::Center)
                 .color(TEXT_PRIMARY),
             text(artist)
-                .size(14)
+                .size(13)
                 .font(theme::font_medium())
                 .align_x(Alignment::Center)
                 .color(Color::from_rgba(1.0, 1.0, 1.0, 0.68)),
         ]
-        .spacing(3)
+        .spacing(2)
         .align_x(Alignment::Center),
-        space::vertical().height(6),
         lyric_col,
-        space::vertical().height(10),
         viz_el,
         seek,
         controls,
     ]
-    .spacing(14)
+    .spacing(8)
     .align_x(Alignment::Center)
-    .padding([0, 32]);
+    .padding([4, 24]);
 
     let foreground = column![
         top_bar,
-        container(center_stage)
-            .width(Length::Fill)
+        smooth_v(
+            scrollable(
+                container(center_stage)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .padding([0, 0]),
+            )
+            .style(theme::subtle_scrollable_style)
             .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
+            .width(Length::Fill),
+        ),
     ]
     .width(Length::Fill)
     .height(Length::Fill);
@@ -1960,36 +1987,31 @@ pub fn zen_view(app: &App) -> Element<'_, Message> {
             ..Default::default()
         });
 
-    if let Some(h) = blurred_handle {
-        container(
-            stack![
-                image(h)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .content_fit(ContentFit::Cover),
-                mesh,
-                dark_scrim,
-                foreground,
-            ]
+    // Constant 4-slot stack so blurred art arrival never remounts `foreground`.
+    let bg_layer: Element<'_, Message> = if let Some(h) = blurred_handle {
+        image(h)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover)
+            .into()
+    } else {
+        container(space::horizontal())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(pal.now_playing_bg(0.0)),
+                ..Default::default()
+            })
+            .into()
+    };
+
+    container(
+        stack![bg_layer, mesh, dark_scrim, foreground]
             .width(Length::Fill)
             .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true)
-        .into()
-    } else {
-        container(
-            stack![mesh, dark_scrim, foreground]
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(pal.now_playing_bg(0.0)),
-            ..Default::default()
-        })
-        .into()
-    }
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .clip(true)
+    .into()
 }
