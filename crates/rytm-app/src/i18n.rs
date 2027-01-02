@@ -53,6 +53,69 @@ pub struct Strings {
     pub local_playlist: &'static str,
     pub no_playlists: &'static str,
     pub no_tracks_match: &'static str,
+    pub no_lyrics_available: &'static str,
+    pub play_song_for_lyrics: &'static str,
+    pub loading_lyrics: &'static str,
+    pub retry: &'static str,
+    pub go_back: &'static str,
+    pub cancel: &'static str,
+    pub confirm: &'static str,
+    pub delete: &'static str,
+    pub rename: &'static str,
+    pub duplicate: &'static str,
+    pub export_m3u: &'static str,
+    pub import_m3u: &'static str,
+    pub open_in_browser: &'static str,
+    pub open_data_folder: &'static str,
+    pub copy_title_artist: &'static str,
+    pub copy_link_at_time: &'static str,
+    pub dislike: &'static str,
+    pub subscribe: &'static str,
+    pub subscribed: &'static str,
+    pub reset_confirm: &'static str,
+    pub clear_cache_confirm: &'static str,
+    pub sign_out_confirm: &'static str,
+    pub audio_output: &'static str,
+    pub private_session: &'static str,
+    pub offline_storage: &'static str,
+    pub streaming_cache: &'static str,
+    pub download_all: &'static str,
+    pub remove_all_offline: &'static str,
+    pub no_results_found: &'static str,
+    pub offline_banner: &'static str,
+    pub end_of_track: &'static str,
+    pub sync_to_playing: &'static str,
+    pub audio_only_ffmpeg: &'static str,
+    pub cancel_download: &'static str,
+    pub undo: &'static str,
+    pub command_palette: &'static str,
+    pub shortcuts_title: &'static str,
+}
+
+/// Returns the grammatically correct Czech noun form for `n`:
+/// `1 -> one`, `2..=4 -> few`, `0 | 5.. -> many`.
+#[allow(dead_code)]
+pub fn cs_plural<'a>(n: usize, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    match n {
+        1 => one,
+        2..=4 => few,
+        _ => many,
+    }
+}
+
+/// Formats a localized track count with proper Czech pluralization (`1 skladba`, `2 skladby`, `5 skladeb`).
+#[allow(dead_code)]
+pub fn tracks_label(lang: AppLanguage, n: usize) -> String {
+    match lang {
+        AppLanguage::English => {
+            if n == 1 {
+                "1 track".to_string()
+            } else {
+                format!("{n} tracks")
+            }
+        }
+        AppLanguage::Czech => format!("{n} {}", cs_plural(n, "skladba", "skladby", "skladeb")),
+    }
 }
 
 pub fn tr(lang: AppLanguage) -> Strings {
@@ -109,6 +172,43 @@ pub fn tr(lang: AppLanguage) -> Strings {
             local_playlist: "Local Playlist",
             no_playlists: "No playlists yet. Create a local playlist or sign in to sync your library.",
             no_tracks_match: "No tracks match the current filter.",
+            no_lyrics_available: "No lyrics available",
+            play_song_for_lyrics: "Play a song to view synced lyrics.",
+            loading_lyrics: "Loading lyrics…",
+            retry: "Retry",
+            go_back: "Go back",
+            cancel: "Cancel",
+            confirm: "Confirm",
+            delete: "Delete",
+            rename: "Rename",
+            duplicate: "Duplicate",
+            export_m3u: "Export M3U",
+            import_m3u: "Import M3U",
+            open_in_browser: "Open in Browser",
+            open_data_folder: "Open Data Folder",
+            copy_title_artist: "Copy Title & Artist",
+            copy_link_at_time: "Copy Link at Current Time",
+            dislike: "Dislike",
+            subscribe: "Subscribe",
+            subscribed: "Subscribed",
+            reset_confirm: "Are you sure you want to reset all settings to defaults?",
+            clear_cache_confirm: "Clear the streaming cache? Offline downloads will be kept.",
+            sign_out_confirm: "Sign out of your YouTube Music account?",
+            audio_output: "Audio Output",
+            private_session: "Private Session",
+            offline_storage: "Offline Storage",
+            streaming_cache: "Streaming Cache",
+            download_all: "Download All",
+            remove_all_offline: "Remove All Offline",
+            no_results_found: "No results found",
+            offline_banner: "You're offline — showing downloaded music",
+            end_of_track: "End of track",
+            sync_to_playing: "Sync to playing",
+            audio_only_ffmpeg: "Audio-only (FFmpeg not installed)",
+            cancel_download: "Cancel download",
+            undo: "Undo",
+            command_palette: "Command Palette",
+            shortcuts_title: "Keyboard Shortcuts",
         },
         AppLanguage::Czech => Strings {
             home: "Domů",
@@ -162,6 +262,74 @@ pub fn tr(lang: AppLanguage) -> Strings {
             local_playlist: "Lokální playlist",
             no_playlists: "Zatím nemáte žádné playlisty. Vytvořte lokální nebo se přihlaste.",
             no_tracks_match: "Žádné skladby neodpovídají filtru.",
+            no_lyrics_available: "Text není k dispozici",
+            play_song_for_lyrics: "Pusťte skladbu pro zobrazení synchronizovaného textu.",
+            loading_lyrics: "Načítám text…",
+            retry: "Zkusit znovu",
+            go_back: "Zpět",
+            cancel: "Zrušit",
+            confirm: "Potvrdit",
+            delete: "Smazat",
+            rename: "Přejmenovat",
+            duplicate: "Duplikovat",
+            export_m3u: "Exportovat M3U",
+            import_m3u: "Importovat M3U",
+            open_in_browser: "Otevřít v prohlížeči",
+            open_data_folder: "Otevřít složku s daty",
+            copy_title_artist: "Kopírovat název a interpreta",
+            copy_link_at_time: "Kopírovat odkaz v aktuálním čase",
+            dislike: "Nelíbí se mi",
+            subscribe: "Odebírat",
+            subscribed: "Odebíráno",
+            reset_confirm: "Opravdu chcete obnovit všechna nastavení na výchozí hodnoty?",
+            clear_cache_confirm: "Chcete vymazat mezipaměť streamování? Offline stažené skladby zůstanou zachovány.",
+            sign_out_confirm: "Chcete se odhlásit ze svého účtu YouTube Music?",
+            audio_output: "Zvukový výstup",
+            private_session: "Soukromá relace",
+            offline_storage: "Offline úložiště",
+            streaming_cache: "Mezipaměť streamování",
+            download_all: "Stáhnout vše",
+            remove_all_offline: "Odstranit vše z offline",
+            no_results_found: "Nebyly nalezeny žádné výsledky",
+            offline_banner: "Jste offline — zobrazuje se stažená hudba",
+            end_of_track: "Konec skladby",
+            sync_to_playing: "Srovnat s přehráváním",
+            audio_only_ffmpeg: "Pouze zvuk (FFmpeg není nainstalován)",
+            cancel_download: "Zrušit stahování",
+            undo: "Zpět",
+            command_palette: "Paleta příkazů",
+            shortcuts_title: "Klávesové zkratky",
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cs_plural_grammar() {
+        assert_eq!(cs_plural(0, "skladba", "skladby", "skladeb"), "skladeb");
+        assert_eq!(cs_plural(1, "skladba", "skladby", "skladeb"), "skladba");
+        assert_eq!(cs_plural(2, "skladba", "skladby", "skladeb"), "skladby");
+        assert_eq!(cs_plural(3, "skladba", "skladby", "skladeb"), "skladby");
+        assert_eq!(cs_plural(4, "skladba", "skladby", "skladeb"), "skladby");
+        assert_eq!(cs_plural(5, "skladba", "skladby", "skladeb"), "skladeb");
+        assert_eq!(cs_plural(12, "skladba", "skladby", "skladeb"), "skladeb");
+        assert_eq!(cs_plural(22, "skladba", "skladby", "skladeb"), "skladeb");
+        assert_eq!(cs_plural(1, "den", "dny", "dní"), "den");
+        assert_eq!(cs_plural(3, "den", "dny", "dní"), "dny");
+        assert_eq!(cs_plural(7, "den", "dny", "dní"), "dní");
+    }
+
+    #[test]
+    fn tracks_label_formats_both_languages() {
+        assert_eq!(tracks_label(AppLanguage::English, 0), "0 tracks");
+        assert_eq!(tracks_label(AppLanguage::English, 1), "1 track");
+        assert_eq!(tracks_label(AppLanguage::English, 5), "5 tracks");
+        assert_eq!(tracks_label(AppLanguage::Czech, 0), "0 skladeb");
+        assert_eq!(tracks_label(AppLanguage::Czech, 1), "1 skladba");
+        assert_eq!(tracks_label(AppLanguage::Czech, 3), "3 skladby");
+        assert_eq!(tracks_label(AppLanguage::Czech, 12), "12 skladeb");
     }
 }

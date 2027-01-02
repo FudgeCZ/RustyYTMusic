@@ -13,10 +13,13 @@ mod views;
 mod widgets;
 
 use app::App;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tracing_subscriber::EnvFilter;
 
+static PANIC_SHOWN: AtomicBool = AtomicBool::new(false);
+
 #[cfg(windows)]
-fn show_error_box(title: &str, msg: &str) {
+fn show_message_box(title: &str, msg: &str, u_type: u32) {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn MessageBoxW(
@@ -28,15 +31,36 @@ fn show_error_box(title: &str, msg: &str) {
     }
     let title_w: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     let msg_w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
-    const MB_ICONERROR: u32 = 0x0000_0010;
     unsafe {
-        let _ = MessageBoxW(0, msg_w.as_ptr(), title_w.as_ptr(), MB_ICONERROR);
+        let _ = MessageBoxW(0, msg_w.as_ptr(), title_w.as_ptr(), u_type);
     }
+}
+
+#[cfg(windows)]
+fn show_error_box(title: &str, msg: &str) {
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    show_message_box(title, msg, MB_ICONERROR);
+}
+
+#[cfg(windows)]
+fn show_info_box(title: &str, msg: &str) {
+    const MB_ICONINFORMATION: u32 = 0x0000_0040;
+    show_message_box(title, msg, MB_ICONINFORMATION);
 }
 
 #[cfg(not(windows))]
 fn show_error_box(title: &str, msg: &str) {
     eprintln!("{title}: {msg}");
+}
+
+#[cfg(not(windows))]
+fn show_info_box(title: &str, msg: &str) {
+    eprintln!("{title}: {msg}");
+}
+
+fn is_self_test_invocation() -> bool {
+    std::env::var_os("RYTM_SELF_TEST_DIR").is_some()
+        || std::env::args().any(|a| a == "--self-test")
 }
 
 fn main() {
@@ -47,20 +71,29 @@ fn main() {
         )
         .init();
 
-    // Ensure fatal panics in release builds (windows_subsystem = "windows") are surfaced to the user.
+    // Ensure fatal panics in release builds (windows_subsystem = "windows") are surfaced once
+    // to the user without spawning concurrent modal storms.
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("RustyYTMusic encountered a fatal error:\n\n{info}");
         tracing::error!("{msg}");
-        show_error_box("RustyYTMusic — Startup / Runtime Error", &msg);
+        if !PANIC_SHOWN.swap(true, Ordering::SeqCst) {
+            show_error_box("RustyYTMusic — Startup / Runtime Error", &msg);
+        }
     }));
 
-    // Pre-validate core initialization so startup failures show a readable dialog instead of closing silently.
-    if let Err(e) = rytm_core::AppPaths::init().and_then(|p| rytm_core::Database::open(&p.db_file).map(|_| ())) {
-        let msg = format!("Failed to initialize RustyYTMusic data store:\n\n{e}");
-        tracing::error!("{msg}");
-        show_error_box("RustyYTMusic — Startup Error", &msg);
-        std::process::exit(1);
-    }
+    // Enforce single instance so two processes never collide on library.db or localhost bridge port.
+    let Some(_single_instance) =
+        rytm_windows::acquire_single_instance_mutex("Local\\RustyYTMusic_SingleInstance")
+    else {
+        tracing::info!("Another instance of RustyYTMusic is already running; exiting.");
+        if !is_self_test_invocation() {
+            show_info_box(
+                "RustyYTMusic",
+                "RustyYTMusic is already running.",
+            );
+        }
+        return;
+    };
 
     // Register Windows AUMID so Taskbar, SMTC & FluentFlyout recognize RustyYTMusic cleanly
     rytm_windows::set_app_user_model_id("Rusty.YouTube-Music");

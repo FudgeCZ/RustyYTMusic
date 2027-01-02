@@ -28,11 +28,38 @@ jobs:
         shell: pwsh
         run: |
           if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $v = "${{ inputs.version }}".TrimStart("v")
+            $v = "${{ inputs.version }}" -replace '^v', ''
           } else {
-            $v = "${{ github.ref_name }}".TrimStart("v")
+            $v = "${{ github.ref_name }}" -replace '^v', ''
           }
           Write-Output "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Verify release version matches Cargo.toml
+        shell: pwsh
+        run: |
+          $inSection = $false
+          $cargoVersion = $null
+          foreach ($line in Get-Content -Path "Cargo.toml") {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^\[(.+)\]$') {
+              $inSection = ($Matches[1] -eq 'workspace.package')
+              continue
+            }
+            if ($inSection -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+              $cargoVersion = $Matches[1]
+              break
+            }
+          }
+          if (-not $cargoVersion) {
+            Write-Error "Could not determine [workspace.package].version from Cargo.toml"
+            exit 1
+          }
+          $releaseVersion = "${{ steps.ver.outputs.version }}"
+          if ($releaseVersion -ne $cargoVersion) {
+            Write-Error "Version mismatch! Tag/input version '$releaseVersion' does not match Cargo.toml workspace version '$cargoVersion'. Bump Cargo.toml before releasing to prevent auto-update loops."
+            exit 1
+          }
+          Write-Host "Version guard passed: $releaseVersion == Cargo.toml ($cargoVersion)"
 
       - name: Run workspace tests
         run: cargo test --workspace

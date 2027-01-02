@@ -41,12 +41,232 @@ pub fn font_bold() -> Font {
     }
 }
 
+/// Monospace font for jitter-free tabular timestamps, stats, ranks & sync offsets.
+#[allow(dead_code)]
+pub fn font_mono() -> Font {
+    Font {
+        family: Family::Monospace,
+        weight: Weight::Medium,
+        ..Font::DEFAULT
+    }
+}
+
+// Type-scale tokens (px) — enforce >= 11px floor across UI labels.
+#[allow(dead_code)]
+pub const FS_MICRO: f32 = 11.0;
+#[allow(dead_code)]
+pub const FS_SM: f32 = 12.0;
+#[allow(dead_code)]
+pub const FS_BODY: f32 = 13.0;
+#[allow(dead_code)]
+pub const FS_LG: f32 = 16.0;
+#[allow(dead_code)]
+pub const FS_TITLE: f32 = 24.0;
+#[allow(dead_code)]
+pub const FS_HERO: f32 = 32.0;
+
+// Corner-radius tokens (px)
+#[allow(dead_code)]
+pub const RAD_SM: f32 = 8.0;
+#[allow(dead_code)]
+pub const RAD_MD: f32 = 12.0;
+#[allow(dead_code)]
+pub const RAD_LG: f32 = 16.0;
+#[allow(dead_code)]
+pub const RAD_PILL: f32 = 999.0;
+
+// Spacing scale tokens (4px grid)
+#[allow(dead_code)]
+pub const SPACE_XS: f32 = 4.0;
+#[allow(dead_code)]
+pub const SPACE_SM: f32 = 8.0;
+#[allow(dead_code)]
+pub const SPACE_MD: f32 = 12.0;
+#[allow(dead_code)]
+pub const SPACE_LG: f32 = 16.0;
+#[allow(dead_code)]
+pub const SPACE_XL: f32 = 24.0;
+
 pub const BORDER_HAIRLINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.065);
 pub const YTM_RED: Color = Color::from_rgb(1.0, 0.0, 0.20); // #FF0033
 pub const TEXT_PRIMARY: Color = Color::from_rgb(0.98, 0.98, 0.99);
 pub const TEXT_SECONDARY: Color = Color::from_rgb(0.66, 0.66, 0.70);
-pub const TEXT_MUTED: Color = Color::from_rgb(0.55, 0.55, 0.60);
+pub const TEXT_MUTED: Color = Color::from_rgb(0.60, 0.60, 0.65);
 pub const SPOTIFY_GREEN: Color = Color::from_rgb(0.114, 0.725, 0.329);
+
+// High-contrast foreground candidates for `on_color()` (#0F0F12 / #FAFAFC)
+pub const ON_DARK: Color = Color::from_rgb(15.0 / 255.0, 15.0 / 255.0, 18.0 / 255.0);
+pub const ON_LIGHT: Color = Color::from_rgb(250.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0);
+
+// Semantic status & focus tokens
+pub const STATUS_SUCCESS: Color = Color::from_rgb(0.133, 0.773, 0.369); // #22C55E
+pub const STATUS_WARNING: Color = Color::from_rgb(0.961, 0.620, 0.043); // #F59E0B
+pub const STATUS_ERROR: Color = Color::from_rgb(0.937, 0.267, 0.267); // #EF4444
+pub const FOCUS_RING: Color = Color::from_rgba(0.92, 0.94, 1.0, 0.78);
+
+/// Semantic toast variants for clear status differentiation.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastKind {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[allow(dead_code)]
+pub fn toast_accent(kind: ToastKind, pal: Palette) -> Color {
+    match kind {
+        ToastKind::Info => pal.m3.primary,
+        ToastKind::Success => STATUS_SUCCESS,
+        ToastKind::Warning => STATUS_WARNING,
+        ToastKind::Error => STATUS_ERROR,
+    }
+}
+
+#[allow(dead_code)]
+pub fn toast_style(kind: ToastKind, pal: Palette) -> impl Fn(&Theme) -> container::Style {
+    let accent = toast_accent(kind, pal);
+    move |_| container::Style {
+        background: Some(Background::Color(Color::from_rgba(
+            0.095, 0.095, 0.112, 0.97,
+        ))),
+        border: Border {
+            color: Color::from_rgba(accent.r, accent.g, accent.b, 0.55),
+            width: 1.25,
+            radius: Radius::from(RAD_MD),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.72),
+            offset: Vector::new(0.0, 10.0),
+            blur_radius: 26.0,
+        },
+        ..Default::default()
+    }
+}
+
+/// Linearizes a single sRGB channel `[0.0..=1.0]` per WCAG 2.1.
+#[inline]
+fn srgb_to_linear(channel: f32) -> f32 {
+    let c = channel.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// True WCAG 2.1 relative luminance using linearized sRGB channels.
+pub fn relative_luminance(c: Color) -> f32 {
+    0.2126 * srgb_to_linear(c.r) + 0.7152 * srgb_to_linear(c.g) + 0.0722 * srgb_to_linear(c.b)
+}
+
+/// WCAG 2.1 contrast ratio between two opaque colors (`1.0 ..= 21.0`).
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Selects `#0F0F12` or `#FAFAFC`, whichever achieves the higher WCAG 2.1 contrast ratio on `bg`.
+pub fn on_color(bg: Color) -> Color {
+    if contrast_ratio(bg, ON_DARK) >= contrast_ratio(bg, ON_LIGHT) {
+        ON_DARK
+    } else {
+        ON_LIGHT
+    }
+}
+
+/// Returns `(bg, fg)` for solid accent badges/pills, lifting overly dark accents off dark
+/// surfaces and nudging mid-tone dead-zone colors so `contrast_ratio(bg, fg) >= 4.5`.
+#[allow(dead_code)]
+pub fn contrast_badge_colors(accent: Color) -> (Color, Color) {
+    let (h, s, mut l) = rgb_to_hsl(accent);
+    let mut bg = accent;
+
+    // Lift near-black / ultra-dark covers so badges stay distinguishable on dark surfaces.
+    if relative_luminance(bg) < 0.045 {
+        for _ in 0..40 {
+            if relative_luminance(bg) >= 0.045 || l >= 0.42 {
+                break;
+            }
+            l = (l + 0.015).min(0.42);
+            bg = hsl_to_rgb(h, s, l);
+        }
+    }
+
+    let fg = on_color(bg);
+    if contrast_ratio(bg, fg) >= 4.5 {
+        return (bg, fg);
+    }
+
+    // Mid-tone dead zone (~0.17..0.20 luminance) where neither #0F0F12 nor #FAFAFC clears 4.5:1.
+    // Nudge lightly away from crossover toward whichever side wins cleanly.
+    let go_lighter = relative_luminance(bg) >= 0.183;
+    for _ in 0..60 {
+        if go_lighter {
+            l = (l + 0.015).min(0.95);
+        } else {
+            l = (l - 0.015).max(0.05);
+        }
+        bg = hsl_to_rgb(h, s, l);
+        let candidate_fg = if go_lighter { ON_DARK } else { ON_LIGHT };
+        if contrast_ratio(bg, candidate_fg) >= 4.5 {
+            return (bg, candidate_fg);
+        }
+    }
+
+    let final_fg = on_color(bg);
+    (bg, final_fg)
+}
+
+/// Centralized vertical dark gradient scrim preventing bright/white artwork from ruining legibility.
+#[allow(dead_code)]
+pub fn scrim_bg(top_alpha: f32, bottom_alpha: f32) -> Background {
+    let top = top_alpha.clamp(0.0, 1.0);
+    let bot = bottom_alpha.clamp(0.0, 1.0);
+    let mid = (top + bot) * 0.5;
+    Background::Gradient(Gradient::Linear(
+        Linear::new(Radians(std::f32::consts::PI))
+            .add_stop(0.0, Color::from_rgba(0.0, 0.0, 0.0, top))
+            .add_stop(0.55, Color::from_rgba(0.0, 0.0, 0.0, mid))
+            .add_stop(1.0, Color::from_rgba(0.0, 0.0, 0.0, bot)),
+    ))
+}
+
+/// Reusable crisp focus ring border for focused input containers & keyboard-focusable wrappers.
+#[allow(dead_code)]
+pub fn focus_ring_border(radius: f32) -> Border {
+    Border {
+        color: FOCUS_RING,
+        width: 2.0,
+        radius: Radius::from(radius),
+    }
+}
+
+/// Reusable container style wrapping a focused widget with a visible 2px focus ring.
+#[allow(dead_code)]
+pub fn focus_ring_style(
+    focused: bool,
+    accent: Color,
+    radius: f32,
+) -> impl Fn(&Theme) -> container::Style {
+    let ring = if contrast_ratio(accent, Color::from_rgb(0.06, 0.06, 0.08)) >= 4.5 {
+        Color::from_rgba(accent.r, accent.g, accent.b, 0.90)
+    } else {
+        FOCUS_RING
+    };
+    move |_| container::Style {
+        border: Border {
+            color: if focused { ring } else { Color::TRANSPARENT },
+            width: if focused { 2.0 } else { 0.0 },
+            radius: Radius::from(radius),
+        },
+        ..Default::default()
+    }
+}
 
 /// Material 3 / Material You dark tonal roles derived dynamically from a seed color.
 #[derive(Debug, Clone, Copy)]
@@ -67,20 +287,28 @@ pub struct M3Palette {
 impl M3Palette {
     pub fn from_seed(seed: Color) -> Self {
         let (h, s, _l) = rgb_to_hsl(seed);
-        // Keep chroma tasteful even on very gray or neon album covers
-        let c = if s < 0.08 { 0.14 } else { s.clamp(0.28, 0.88) };
+        // Preserve neutral graphite tones on grayscale covers instead of clamping hue=0 to dusty pink.
+        let is_neutral = s < 0.06;
+        let c_hi = if is_neutral { 0.0 } else { s.clamp(0.28, 0.88) };
+        let sat = |mult: f32, lo: f32, hi: f32| {
+            if is_neutral {
+                0.0
+            } else {
+                (c_hi * mult).clamp(lo, hi)
+            }
+        };
         Self {
-            primary: hsl_to_rgb(h, (c * 0.92).clamp(0.32, 0.84), 0.78),
-            on_primary: hsl_to_rgb(h, (c * 0.70).clamp(0.22, 0.65), 0.14),
-            primary_container: hsl_to_rgb(h, (c * 0.68).clamp(0.24, 0.62), 0.28),
-            on_primary_container: hsl_to_rgb(h, (c * 0.85).clamp(0.28, 0.80), 0.92),
-            secondary_container: hsl_to_rgb(h, (c * 0.34).clamp(0.10, 0.34), 0.21),
-            surface_dim: hsl_to_rgb(h, (c * 0.28).clamp(0.06, 0.20), 0.045),
-            surface: hsl_to_rgb(h, (c * 0.24).clamp(0.06, 0.17), 0.075),
-            surface_container: hsl_to_rgb(h, (c * 0.22).clamp(0.05, 0.16), 0.115),
-            surface_container_high: hsl_to_rgb(h, (c * 0.22).clamp(0.05, 0.16), 0.158),
+            primary: hsl_to_rgb(h, sat(0.92, 0.32, 0.84), 0.78),
+            on_primary: hsl_to_rgb(h, sat(0.70, 0.22, 0.65), 0.14),
+            primary_container: hsl_to_rgb(h, sat(0.68, 0.24, 0.62), 0.28),
+            on_primary_container: hsl_to_rgb(h, sat(0.85, 0.28, 0.80), 0.92),
+            secondary_container: hsl_to_rgb(h, sat(0.34, 0.10, 0.34), 0.21),
+            surface_dim: hsl_to_rgb(h, sat(0.28, 0.06, 0.20), 0.045),
+            surface: hsl_to_rgb(h, sat(0.24, 0.06, 0.17), 0.075),
+            surface_container: hsl_to_rgb(h, sat(0.22, 0.05, 0.16), 0.115),
+            surface_container_high: hsl_to_rgb(h, sat(0.22, 0.05, 0.16), 0.158),
             outline_variant: {
-                let b = hsl_to_rgb(h, (c * 0.28).clamp(0.06, 0.24), 0.36);
+                let b = hsl_to_rgb(h, sat(0.28, 0.06, 0.24), 0.36);
                 Color::from_rgba(b.r, b.g, b.b, 0.30)
             },
         }
@@ -258,7 +486,11 @@ impl Palette {
             _ if mode == AccentMode::DynamicAlbum => {
                 let s = ThemeSurfaces::from_preset(preset);
                 ThemeSurfaces {
-                    base: blend(s.base, m3.surface_dim, 0.55),
+                    base: if preset == ThemePreset::OledBlack {
+                        Color::BLACK
+                    } else {
+                        blend(s.base, m3.surface_dim, 0.55)
+                    },
                     surface: blend(s.surface, m3.surface, 0.52),
                     card: blend(s.card, m3.surface_container, 0.48),
                 }
@@ -406,11 +638,12 @@ pub fn generate_blurred_backdrop(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
         let g = px[1] as f32 / 255.0;
         let b = px[2] as f32 / 255.0;
         let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let sat_boost = 1.38;
+        let sat_boost = 1.28;
         let dx = x as f32 - cx;
         let dy = y as f32 - cy;
         let dist = ((dx * dx + dy * dy).sqrt() / max_d).clamp(0.0, 1.0);
-        let vignette = 0.64 - dist * 0.30; // Brighter atmospheric center, velvet-dark edges
+        // Stronger velvet vignette floor keeps bright/white covers reliably readable under lyrics.
+        let vignette = 0.50 - dist * 0.26;
         let dr = (lum + (r - lum) * sat_boost).clamp(0.0, 1.0) * vignette;
         let dg = (lum + (g - lum) * sat_boost).clamp(0.0, 1.0) * vignette;
         let db = (lum + (b - lum) * sat_boost).clamp(0.0, 1.0) * vignette;
@@ -505,18 +738,45 @@ pub fn player_bar_style(pal: Palette) -> impl Fn(&Theme) -> container::Style {
 }
 
 pub fn ghost_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let bg = match status {
-        button::Status::Hovered => Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.09))),
-        button::Status::Pressed => Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14))),
-        _ => None,
+    let (bg, text_color, border) = match status {
+        button::Status::Hovered => (
+            Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.09))),
+            TEXT_PRIMARY,
+            Border {
+                radius: Radius::from(RAD_SM),
+                ..Default::default()
+            },
+        ),
+        button::Status::Pressed => (
+            Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.14))),
+            TEXT_PRIMARY,
+            Border {
+                color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                width: 1.0,
+                radius: Radius::from(RAD_SM),
+            },
+        ),
+        button::Status::Disabled => (
+            None,
+            Color::from_rgba(TEXT_MUTED.r, TEXT_MUTED.g, TEXT_MUTED.b, 0.46),
+            Border {
+                radius: Radius::from(RAD_SM),
+                ..Default::default()
+            },
+        ),
+        button::Status::Active => (
+            None,
+            TEXT_PRIMARY,
+            Border {
+                radius: Radius::from(RAD_SM),
+                ..Default::default()
+            },
+        ),
     };
     button::Style {
         background: bg,
-        text_color: TEXT_PRIMARY,
-        border: Border {
-            radius: Radius::from(8.0),
-            ..Default::default()
-        },
+        text_color,
+        border,
         ..Default::default()
     }
 }
@@ -546,28 +806,37 @@ pub fn row_button_style(is_active: bool) -> impl Fn(&Theme, button::Status) -> b
 
 pub fn media_card_button_style(pal: Palette) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
-        let (bg, border_color) = match status {
+        let tonal_hover = blend(
+            blend(pal.surfaces.card, pal.m3.surface_container_high, 0.55),
+            Color::WHITE,
+            0.045,
+        );
+        let tonal_pressed = blend(tonal_hover, Color::WHITE, 0.05);
+        let (bg, border_color, text_color) = match status {
             button::Status::Hovered => (
-                Color::from_rgb(
-                    (pal.surfaces.card.r + 0.05).min(1.0),
-                    (pal.surfaces.card.g + 0.05).min(1.0),
-                    (pal.surfaces.card.b + 0.05).min(1.0),
-                ),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+                tonal_hover,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                TEXT_PRIMARY,
             ),
             button::Status::Pressed => (
-                Color::from_rgb(
-                    (pal.surfaces.card.r + 0.08).min(1.0),
-                    (pal.surfaces.card.g + 0.08).min(1.0),
-                    (pal.surfaces.card.b + 0.08).min(1.0),
-                ),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.15),
+                tonal_pressed,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                TEXT_PRIMARY,
             ),
-            _ => (pal.surfaces.card, Color::from_rgba(1.0, 1.0, 1.0, 0.035)),
+            button::Status::Disabled => (
+                Color::from_rgba(pal.surfaces.card.r, pal.surfaces.card.g, pal.surfaces.card.b, 0.52),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.02),
+                Color::from_rgba(TEXT_MUTED.r, TEXT_MUTED.g, TEXT_MUTED.b, 0.48),
+            ),
+            button::Status::Active => (
+                pal.surfaces.card,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.04),
+                TEXT_PRIMARY,
+            ),
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: TEXT_PRIMARY,
+            text_color,
             border: Border {
                 color: border_color,
                 width: 1.0,
@@ -593,15 +862,53 @@ pub fn m3_nav_button_style(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
-        let (bg, border_color) = if active {
+        let pressed = matches!(status, button::Status::Pressed);
+        let disabled = matches!(status, button::Status::Disabled);
+        let (bg, border_color, border_w, text_color) = if disabled {
+            (
+                if active {
+                    Some(Background::Color(Color::from_rgba(
+                        pal.m3.secondary_container.r,
+                        pal.m3.secondary_container.g,
+                        pal.m3.secondary_container.b,
+                        0.32,
+                    )))
+                } else {
+                    None
+                },
+                Color::TRANSPARENT,
+                0.0,
+                Color::from_rgba(TEXT_MUTED.r, TEXT_MUTED.g, TEXT_MUTED.b, 0.46),
+            )
+        } else if active {
             (
                 Some(Background::Color(Color::from_rgba(
                     pal.m3.secondary_container.r,
                     pal.m3.secondary_container.g,
                     pal.m3.secondary_container.b,
-                    if hovered { 0.92 } else { 0.78 },
+                    if pressed {
+                        0.98
+                    } else if hovered {
+                        0.92
+                    } else {
+                        0.78
+                    },
                 ))),
-                Color::from_rgba(pal.m3.primary.r, pal.m3.primary.g, pal.m3.primary.b, 0.16),
+                Color::from_rgba(pal.m3.primary.r, pal.m3.primary.g, pal.m3.primary.b, if pressed { 0.30 } else { 0.16 }),
+                1.0,
+                pal.m3.on_primary_container,
+            )
+        } else if pressed {
+            (
+                Some(Background::Color(Color::from_rgba(
+                    pal.m3.surface_container_high.r,
+                    pal.m3.surface_container_high.g,
+                    pal.m3.surface_container_high.b,
+                    0.92,
+                ))),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                1.0,
+                TEXT_PRIMARY,
             )
         } else if hovered {
             (
@@ -612,21 +919,19 @@ pub fn m3_nav_button_style(
                     0.75,
                 ))),
                 Color::TRANSPARENT,
+                0.0,
+                TEXT_PRIMARY,
             )
         } else {
-            (None, Color::TRANSPARENT)
+            (None, Color::TRANSPARENT, 0.0, TEXT_SECONDARY)
         };
         button::Style {
             background: bg,
-            text_color: if active {
-                pal.m3.on_primary_container
-            } else {
-                TEXT_SECONDARY
-            },
+            text_color,
             border: Border {
                 color: border_color,
-                width: if active { 1.0 } else { 0.0 },
-                radius: Radius::from(12.0),
+                width: border_w,
+                radius: Radius::from(RAD_MD),
             },
             ..Default::default()
         }
@@ -635,20 +940,53 @@ pub fn m3_nav_button_style(
 
 pub fn nav_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
-        let bg = if active {
-            Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.10)))
-        } else if matches!(status, button::Status::Hovered) {
-            Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.06)))
-        } else {
-            None
+        let (bg, text_color, border) = match status {
+            button::Status::Disabled => (
+                if active {
+                    Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04)))
+                } else {
+                    None
+                },
+                Color::from_rgba(TEXT_MUTED.r, TEXT_MUTED.g, TEXT_MUTED.b, 0.46),
+                Border {
+                    radius: Radius::from(9.0),
+                    ..Default::default()
+                },
+            ),
+            button::Status::Pressed => (
+                Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, if active { 0.16 } else { 0.11 }))),
+                TEXT_PRIMARY,
+                Border {
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.12),
+                    width: 1.0,
+                    radius: Radius::from(9.0),
+                },
+            ),
+            button::Status::Hovered => (
+                Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, if active { 0.13 } else { 0.07 }))),
+                TEXT_PRIMARY,
+                Border {
+                    radius: Radius::from(9.0),
+                    ..Default::default()
+                },
+            ),
+            button::Status::Active => (
+                if active {
+                    Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.10)))
+                } else {
+                    None
+                },
+                if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
+                Border {
+                    radius: Radius::from(9.0),
+                    ..Default::default()
+                },
+            ),
         };
         button::Style {
             background: bg,
-            text_color: if active { TEXT_PRIMARY } else { TEXT_SECONDARY },
-            border: Border {
-                radius: Radius::from(9.0),
-                ..Default::default()
-            },
+            text_color,
+            border,
             ..Default::default()
         }
     }
@@ -677,14 +1015,19 @@ pub fn hairline_rule_style(_theme: &Theme) -> rule::Style {
 
 /// Quiet bordered secondary action button (distinct from selected pills/chips).
 pub fn secondary_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let (bg, border_alpha) = match status {
-        button::Status::Hovered => (Color::from_rgba(1.0, 1.0, 1.0, 0.14), 0.22),
-        button::Status::Pressed => (Color::from_rgba(1.0, 1.0, 1.0, 0.20), 0.28),
-        _ => (Color::from_rgba(1.0, 1.0, 1.0, 0.08), 0.14),
+    let (bg, border_alpha, text_color) = match status {
+        button::Status::Hovered => (Color::from_rgba(1.0, 1.0, 1.0, 0.14), 0.22, TEXT_PRIMARY),
+        button::Status::Pressed => (Color::from_rgba(1.0, 1.0, 1.0, 0.20), 0.30, TEXT_PRIMARY),
+        button::Status::Disabled => (
+            Color::from_rgba(1.0, 1.0, 1.0, 0.03),
+            0.06,
+            Color::from_rgba(TEXT_MUTED.r, TEXT_MUTED.g, TEXT_MUTED.b, 0.46),
+        ),
+        button::Status::Active => (Color::from_rgba(1.0, 1.0, 1.0, 0.08), 0.14, TEXT_PRIMARY),
     };
     button::Style {
         background: Some(Background::Color(bg)),
-        text_color: TEXT_PRIMARY,
+        text_color,
         border: Border {
             color: Color::from_rgba(1.0, 1.0, 1.0, border_alpha),
             width: 1.0,
@@ -700,34 +1043,59 @@ pub fn pill_button_style(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
-        let (bg, text_color) = if active {
-            let c = if hovered {
-                Color::from_rgb(
-                    (accent.r * 1.10).min(1.0),
-                    (accent.g * 1.10).min(1.0),
-                    (accent.b * 1.10).min(1.0),
-                )
+        let pressed = matches!(status, button::Status::Pressed);
+        let disabled = matches!(status, button::Status::Disabled);
+        let (bg, text_color, border_color) = if disabled {
+            (
+                Color::from_rgba(
+                    if active { accent.r } else { 1.0 },
+                    if active { accent.g } else { 1.0 },
+                    if active { accent.b } else { 1.0 },
+                    if active { 0.24 } else { 0.04 },
+                ),
+                Color::from_rgba(TEXT_MUTED.r, TEXT_MUTED.g, TEXT_MUTED.b, 0.48),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.05),
+            )
+        } else if active {
+            let base_fg = on_color(accent);
+            let c = if pressed {
+                blend(accent, Color::BLACK, 0.12)
+            } else if hovered {
+                // Shift gently toward the side that boosts contrast even further on hover.
+                if base_fg == ON_DARK {
+                    blend(accent, Color::WHITE, 0.09)
+                } else {
+                    blend(accent, Color::BLACK, 0.09)
+                }
             } else {
                 accent
             };
-            // Ensure crisp text contrast on bright accents (Cyan, Amber, Spotify Green, DynamicAlbum)
-            let lum = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-            let fg = if lum > 0.50 {
-                Color::from_rgb(0.06, 0.06, 0.07)
-            } else {
-                TEXT_PRIMARY
-            };
-            (c, fg)
+            let fg = on_color(c);
+            (c, fg, Color::from_rgba(1.0, 1.0, 1.0, if pressed { 0.26 } else { 0.14 }))
+        } else if pressed {
+            (
+                Color::from_rgba(1.0, 1.0, 1.0, 0.20),
+                TEXT_PRIMARY,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+            )
         } else if hovered {
-            (Color::from_rgba(1.0, 1.0, 1.0, 0.14), TEXT_PRIMARY)
+            (
+                Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                TEXT_PRIMARY,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+            )
         } else {
-            (Color::from_rgba(1.0, 1.0, 1.0, 0.08), TEXT_PRIMARY)
+            (
+                Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                TEXT_PRIMARY,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.06),
+            )
         };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color,
             border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, if active { 0.14 } else { 0.06 }),
+                color: border_color,
                 width: 1.0,
                 radius: Radius::from(18.0),
             },
@@ -740,51 +1108,89 @@ pub fn pill_button_style(
 pub fn white_chip_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
         let hovered = matches!(status, button::Status::Hovered);
-        let (bg, fg) = if active {
+        let pressed = matches!(status, button::Status::Pressed);
+        let disabled = matches!(status, button::Status::Disabled);
+        let (bg, fg, border_color) = if disabled {
             (
-                if hovered {
+                Color::from_rgba(1.0, 1.0, 1.0, if active { 0.22 } else { 0.04 }),
+                Color::from_rgba(TEXT_MUTED.r, TEXT_MUTED.g, TEXT_MUTED.b, 0.46),
+                Color::TRANSPARENT,
+            )
+        } else if active {
+            (
+                if pressed {
+                    Color::from_rgb(0.84, 0.84, 0.86)
+                } else if hovered {
                     Color::from_rgb(0.92, 0.92, 0.92)
                 } else {
                     Color::WHITE
                 },
-                Color::from_rgb(0.06, 0.06, 0.06),
+                ON_DARK,
+                Color::TRANSPARENT,
             )
         } else {
             (
-                if hovered {
+                if pressed {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+                } else if hovered {
                     Color::from_rgba(1.0, 1.0, 1.0, 0.16)
                 } else {
                     Color::from_rgba(1.0, 1.0, 1.0, 0.09)
                 },
                 TEXT_PRIMARY,
+                if pressed {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                } else {
+                    Color::TRANSPARENT
+                },
             )
         };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: fg,
             border: Border {
-                radius: Radius::from(8.0),
-                ..Default::default()
+                color: border_color,
+                width: if pressed && !active { 1.0 } else { 0.0 },
+                radius: Radius::from(RAD_SM),
             },
             ..Default::default()
         }
     }
 }
 
-pub fn play_circle_button_style(_accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn play_circle_button_style(accent: Color) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme, status| {
-        let (bg, border_color) = match status {
-            button::Status::Hovered => (Color::WHITE, Color::WHITE),
-            button::Status::Pressed => (Color::from_rgb(0.86, 0.86, 0.88), Color::from_rgb(0.86, 0.86, 0.88)),
-            _ => (Color::from_rgb(0.96, 0.96, 0.97), Color::from_rgb(0.96, 0.96, 0.97)),
+        let (base_bg, _base_fg) = contrast_badge_colors(accent);
+        let (bg, border_color, border_w) = match status {
+            button::Status::Hovered => (
+                blend(base_bg, Color::WHITE, 0.12),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+                1.0,
+            ),
+            button::Status::Pressed => (
+                blend(base_bg, Color::BLACK, 0.14),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.28),
+                1.0,
+            ),
+            button::Status::Disabled => (
+                Color::from_rgba(base_bg.r, base_bg.g, base_bg.b, 0.28),
+                Color::TRANSPARENT,
+                0.0,
+            ),
+            button::Status::Active => (base_bg, base_bg, 0.0),
+        };
+        let text_color = if matches!(status, button::Status::Disabled) {
+            Color::from_rgba(TEXT_MUTED.r, TEXT_MUTED.g, TEXT_MUTED.b, 0.48)
+        } else {
+            on_color(bg)
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: Color::from_rgb(0.06, 0.06, 0.07),
+            text_color,
             border: Border {
                 color: border_color,
-                width: 0.0,
-                radius: Radius::from(22.0),
+                width: border_w,
+                radius: Radius::from(RAD_PILL),
             },
             ..Default::default()
         }
@@ -817,30 +1223,46 @@ pub fn accent_circle_button_style(accent: Color) -> impl Fn(&Theme, button::Stat
 }
 
 pub fn search_input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
-    let (bg, border_color) = match status {
+    let (bg, border_color, border_w, value_color, placeholder_color) = match status {
         text_input::Status::Focused { .. } => (
             Color::from_rgb(0.145, 0.145, 0.165),
-            Color::from_rgba(1.0, 1.0, 1.0, 0.34),
+            FOCUS_RING,
+            2.0,
+            TEXT_PRIMARY,
+            TEXT_MUTED,
         ),
         text_input::Status::Hovered => (
             Color::from_rgb(0.130, 0.130, 0.148),
-            Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.22),
+            1.0,
+            TEXT_PRIMARY,
+            TEXT_MUTED,
         ),
-        _ => (
+        text_input::Status::Disabled => (
+            Color::from_rgba(0.085, 0.085, 0.098, 0.65),
+            Color::from_rgba(1.0, 1.0, 1.0, 0.05),
+            1.0,
+            Color::from_rgba(TEXT_MUTED.r, TEXT_MUTED.g, TEXT_MUTED.b, 0.46),
+            Color::from_rgba(TEXT_MUTED.r, TEXT_MUTED.g, TEXT_MUTED.b, 0.36),
+        ),
+        text_input::Status::Active => (
             Color::from_rgb(0.105, 0.105, 0.120),
             Color::from_rgba(1.0, 1.0, 1.0, 0.09),
+            1.0,
+            TEXT_PRIMARY,
+            TEXT_MUTED,
         ),
     };
     text_input::Style {
         background: Background::Color(bg),
         border: Border {
             color: border_color,
-            width: 1.0,
+            width: border_w,
             radius: Radius::from(20.0),
         },
         icon: TEXT_SECONDARY,
-        placeholder: TEXT_MUTED,
-        value: TEXT_PRIMARY,
+        placeholder: placeholder_color,
+        value: value_color,
         selection: Color::from_rgba(1.0, 0.15, 0.25, 0.38),
     }
 }
@@ -860,8 +1282,8 @@ pub fn liked_badge_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Gradient(Gradient::Linear(
             Linear::new(Radians(std::f32::consts::FRAC_PI_4))
-                .add_stop(0.0, Color::from_rgb(0.45, 0.18, 0.85))
-                .add_stop(1.0, Color::from_rgb(1.0, 0.10, 0.35)),
+                .add_stop(0.0, Color::from_rgb(0.38, 0.14, 0.72))
+                .add_stop(1.0, Color::from_rgb(0.72, 0.08, 0.28)),
         ))),
         border: Border {
             radius: Radius::from(6.0),
@@ -875,8 +1297,8 @@ pub fn offline_badge_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Gradient(Gradient::Linear(
             Linear::new(Radians(std::f32::consts::FRAC_PI_4))
-                .add_stop(0.0, Color::from_rgb(0.06, 0.45, 0.24))
-                .add_stop(1.0, SPOTIFY_GREEN),
+                .add_stop(0.0, Color::from_rgb(0.04, 0.34, 0.18))
+                .add_stop(1.0, Color::from_rgb(0.055, 0.478, 0.235)),
         ))),
         border: Border {
             radius: Radius::from(6.0),
@@ -979,5 +1401,83 @@ pub fn subtle_scrollable_style(_theme: &Theme, status: scrollable::Status) -> sc
             shadow: Shadow::default(),
             icon: TEXT_SECONDARY,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wcag_relative_luminance_anchors() {
+        assert!((relative_luminance(Color::BLACK) - 0.0).abs() < 1e-5);
+        assert!((relative_luminance(Color::WHITE) - 1.0).abs() < 1e-5);
+        assert!((contrast_ratio(Color::BLACK, Color::WHITE) - 21.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn on_color_picks_highest_contrast_for_flagship_accents() {
+        let cases = [
+            ("YTM_RED", YTM_RED),
+            ("SpotifyGreen", SPOTIFY_GREEN),
+            ("Cyan", Color::from_rgb8(0x06, 0xB6, 0xD4)),
+            ("Amber", Color::from_rgb8(0xF5, 0x9E, 0x0B)),
+            ("Violet", Color::from_rgb8(0x8B, 0x5C, 0xF6)),
+            ("Navy", Color::from_rgb8(0x1E, 0x3A, 0x8A)),
+            ("DeepPurple", Color::from_rgb8(0x4C, 0x1D, 0x95)),
+        ];
+        for (name, bg) in cases {
+            let chosen = on_color(bg);
+            let other = if chosen == ON_DARK { ON_LIGHT } else { ON_DARK };
+            let cr_chosen = contrast_ratio(bg, chosen);
+            let cr_other = contrast_ratio(bg, other);
+            assert!(
+                cr_chosen >= cr_other,
+                "{name}: expected chosen {chosen:?} ({cr_chosen:.2}) >= other ({cr_other:.2})"
+            );
+            assert!(
+                cr_chosen >= 4.49,
+                "{name}: expected AA contrast >= 4.5, got {cr_chosen:.2}"
+            );
+        }
+        assert_eq!(on_color(YTM_RED), ON_DARK);
+        assert_eq!(on_color(SPOTIFY_GREEN), ON_DARK);
+        assert_eq!(on_color(Color::from_rgb8(0x06, 0xB6, 0xD4)), ON_DARK);
+        assert_eq!(on_color(Color::from_rgb8(0xF5, 0x9E, 0x0B)), ON_DARK);
+        assert_eq!(on_color(Color::from_rgb8(0x8B, 0x5C, 0xF6)), ON_DARK);
+        assert_eq!(on_color(Color::from_rgb8(0x1E, 0x3A, 0x8A)), ON_LIGHT);
+        assert_eq!(on_color(Color::from_rgb8(0x4C, 0x1D, 0x95)), ON_LIGHT);
+    }
+
+    #[test]
+    fn contrast_badge_colors_always_clears_aa_and_lifts_darks() {
+        let accents = [
+            Color::from_rgb8(0x05, 0x05, 0x08),
+            Color::from_rgb8(0x1E, 0x3A, 0x8A),
+            Color::from_rgb8(0x4C, 0x1D, 0x95),
+            Color::from_rgb8(0xE8, 0x28, 0x50),
+            Color::from_rgb8(0x78, 0x78, 0x78),
+            YTM_RED,
+            SPOTIFY_GREEN,
+            Color::WHITE,
+        ];
+        for acc in accents {
+            let (bg, fg) = contrast_badge_colors(acc);
+            let cr = contrast_ratio(bg, fg);
+            assert!(cr >= 4.5, "accent {acc:?} -> bg {bg:?} fg {fg:?} CR {cr:.2} < 4.5");
+            assert!(
+                relative_luminance(bg) >= 0.044,
+                "accent {acc:?} was not lifted off dark background: L={:.4}",
+                relative_luminance(bg)
+            );
+        }
+    }
+
+    #[test]
+    fn neutral_seed_stays_neutral_in_m3_palette() {
+        let m3 = M3Palette::from_seed(Color::from_rgb8(0x40, 0x40, 0x40));
+        assert!((m3.primary.r - m3.primary.g).abs() < 1e-4);
+        assert!((m3.primary.g - m3.primary.b).abs() < 1e-4);
+        assert!((m3.surface.r - m3.surface.b).abs() < 1e-4);
     }
 }

@@ -54,6 +54,17 @@ impl<'a, Message> SmoothScroll<'a, Message> {
     }
 }
 
+/// Converts a mouse wheel or trackpad scroll delta into a normalized volume step
+/// (e.g. `+0.05` per wheel line up, `-0.05` per wheel line down) for player-bar volume scrubbing.
+#[allow(dead_code)]
+pub fn wheel_volume_delta(delta: mouse::ScrollDelta) -> f32 {
+    let step = match delta {
+        mouse::ScrollDelta::Lines { y, .. } => y * 0.05,
+        mouse::ScrollDelta::Pixels { y, .. } => (y / 120.0) * 0.05,
+    };
+    step.clamp(-0.15, 0.15)
+}
+
 #[derive(Debug, Default)]
 struct SmoothScrollState {
     rem_x: f32,
@@ -64,11 +75,50 @@ struct SmoothScrollState {
     is_pixel_input: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ScrollMetrics {
+    tx: f32,
+    ty: f32,
+    max_x: f32,
+    max_y: f32,
+}
+
+#[derive(Default)]
+struct ScrollProbe {
+    found: Option<ScrollMetrics>,
+}
+
+impl Operation for ScrollProbe {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        if self.found.is_none() {
+            operate(self);
+        }
+    }
+
+    fn scrollable(
+        &mut self,
+        _id: Option<&iced::widget::Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        _state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if self.found.is_none() {
+            self.found = Some(ScrollMetrics {
+                tx: translation.x,
+                ty: translation.y,
+                max_x: (content_bounds.width - bounds.width).max(0.0),
+                max_y: (content_bounds.height - bounds.height).max(0.0),
+            });
+        }
+    }
+}
+
 const MAX_QUEUED_PX: f32 = 820.0;
 const LINE_STEP_V_PX: f32 = 96.0;
 const LINE_STEP_H_PX: f32 = 124.0;
 const DAMPING_WHEEL: f32 = 12.0; // Silky ~0.35s glide on mouse wheel
-const DAMPING_TRACKPAD: f32 = 24.0; // Crisp responsive feel on precision trackpads
+const DAMPING_TRACKPAD: f32 = 36.0; // Crisp, responsive feel on precision trackpads
 
 impl<'a, Message> Widget<Message, Theme, Renderer> for SmoothScroll<'a, Message> {
     fn size(&self) -> Size<Length> {
@@ -185,6 +235,19 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SmoothScroll<'a, Message>
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
                 state.shift_down = mods.shift();
+                self.inner.as_widget_mut().update(
+                    &mut tree.children[0],
+                    event,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+            }
+            Event::Window(window::Event::Unfocused) => {
+                state.shift_down = false;
                 self.inner.as_widget_mut().update(
                     &mut tree.children[0],
                     event,
@@ -344,48 +407,112 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for SmoothScroll<'a, Message>
                         state.rem_y = 0.0;
                     }
 
-                    let synthetic_cursor = state
-                        .last_cursor
-                        .map(mouse::Cursor::Available)
-                        .unwrap_or(cursor);
-
-                    let synthetic = Event::Mouse(mouse::Event::WheelScrolled {
-                        delta: mouse::ScrollDelta::Pixels {
-                            x: step_x,
-                            y: step_y,
-                        },
-                    });
-
-                    // Use an isolated shell so inner capture_event() cannot block sibling RedrawRequested!
-                    let mut temp_msgs = Vec::new();
-                    let mut temp_shell = Shell::new(&mut temp_msgs);
-                    self.inner.as_widget_mut().update(
+                    let mut before_probe = ScrollProbe::default();
+                    self.inner.as_widget_mut().operate(
                         &mut tree.children[0],
-                        &synthetic,
                         layout,
-                        synthetic_cursor,
                         renderer,
-                        clipboard,
-                        &mut temp_shell,
-                        viewport,
+                        &mut before_probe,
                     );
-                    let layout_invalid = temp_shell.is_layout_invalid();
-                    let widgets_invalid = temp_shell.are_widgets_invalid();
-                    let redraw_req = temp_shell.redraw_request();
-                    drop(temp_shell);
-                    for m in temp_msgs {
-                        shell.publish(m);
+
+                    // Immediately stop momentum if already pinned at a scroll boundary.
+                    let mut adj_step_x = step_x;
+                    let mut adj_step_y = step_y;
+                    if let Some(before) = before_probe.found {
+                        if self.axis == ScrollAxis::Vertical && step_y.abs() > 0.05 {
+                            if before.max_y <= 0.5
+                                || (step_y > 0.0 && before.ty <= 0.05)
+                                || (step_y < 0.0 && before.ty >= before.max_y - 0.05)
+                            {
+                                state.rem_y = 0.0;
+                                adj_step_y = 0.0;
+                            }
+                        }
+                        if self.axis == ScrollAxis::Horizontal && step_x.abs() > 0.05 {
+                            if before.max_x <= 0.5
+                                || (step_x > 0.0 && before.tx <= 0.05)
+                                || (step_x < 0.0 && before.tx >= before.max_x - 0.05)
+                            {
+                                state.rem_x = 0.0;
+                                adj_step_x = 0.0;
+                            }
+                        }
                     }
-                    if layout_invalid {
-                        shell.invalidate_layout();
-                    }
-                    if widgets_invalid {
-                        shell.invalidate_widgets();
-                    }
-                    if redraw_req == window::RedrawRequest::NextFrame {
-                        shell.request_redraw();
-                    } else if let window::RedrawRequest::At(at) = redraw_req {
-                        shell.request_redraw_at(at);
+
+                    if adj_step_x.abs() > 0.01 || adj_step_y.abs() > 0.01 {
+                        let synthetic_cursor = state
+                            .last_cursor
+                            .map(mouse::Cursor::Available)
+                            .unwrap_or(cursor);
+
+                        let synthetic = Event::Mouse(mouse::Event::WheelScrolled {
+                            delta: mouse::ScrollDelta::Pixels {
+                                x: adj_step_x,
+                                y: adj_step_y,
+                            },
+                        });
+
+                        // Use an isolated shell so inner capture_event() cannot block sibling RedrawRequested!
+                        let mut temp_msgs = Vec::new();
+                        let mut temp_shell = Shell::new(&mut temp_msgs);
+                        self.inner.as_widget_mut().update(
+                            &mut tree.children[0],
+                            &synthetic,
+                            layout,
+                            synthetic_cursor,
+                            renderer,
+                            clipboard,
+                            &mut temp_shell,
+                            viewport,
+                        );
+                        let layout_invalid = temp_shell.is_layout_invalid();
+                        let widgets_invalid = temp_shell.are_widgets_invalid();
+                        let redraw_req = temp_shell.redraw_request();
+                        drop(temp_shell);
+                        for m in temp_msgs {
+                            shell.publish(m);
+                        }
+                        if layout_invalid {
+                            shell.invalidate_layout();
+                        }
+                        if widgets_invalid {
+                            shell.invalidate_widgets();
+                        }
+                        if redraw_req == window::RedrawRequest::NextFrame {
+                            shell.request_redraw();
+                        } else if let window::RedrawRequest::At(at) = redraw_req {
+                            shell.request_redraw_at(at);
+                        }
+
+                        // Stop momentum immediately on the frame we hit the top/bottom/left/right edge.
+                        let mut after_probe = ScrollProbe::default();
+                        self.inner.as_widget_mut().operate(
+                            &mut tree.children[0],
+                            layout,
+                            renderer,
+                            &mut after_probe,
+                        );
+                        if let (Some(before), Some(after)) = (before_probe.found, after_probe.found)
+                        {
+                            if self.axis == ScrollAxis::Vertical && adj_step_y.abs() > 0.05 {
+                                if after.max_y <= 0.5
+                                    || (after.ty - before.ty).abs() < 0.05
+                                    || (state.rem_y > 0.0 && after.ty <= 0.05)
+                                    || (state.rem_y < 0.0 && after.ty >= after.max_y - 0.05)
+                                {
+                                    state.rem_y = 0.0;
+                                }
+                            }
+                            if self.axis == ScrollAxis::Horizontal && adj_step_x.abs() > 0.05 {
+                                if after.max_x <= 0.5
+                                    || (after.tx - before.tx).abs() < 0.05
+                                    || (state.rem_x > 0.0 && after.tx <= 0.05)
+                                    || (state.rem_x < 0.0 && after.tx >= after.max_x - 0.05)
+                                {
+                                    state.rem_x = 0.0;
+                                }
+                            }
+                        }
                     }
 
                     if state.rem_x.abs() > 0.05 || state.rem_y.abs() > 0.05 {

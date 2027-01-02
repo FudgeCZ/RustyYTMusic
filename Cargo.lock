@@ -4809,7 +4809,7 @@ dependencies = [
 
 [[package]]
 name = "rytm-app"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -4832,7 +4832,7 @@ dependencies = [
 
 [[package]]
 name = "rytm-audio"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "biquad",
@@ -4840,14 +4840,13 @@ dependencies = [
  "reqwest",
  "rytm-core",
  "symphonia",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "rytm-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -4855,13 +4854,12 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tracing",
 ]
 
 [[package]]
 name = "rytm-innertube"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -4872,14 +4870,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha1",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "rytm-windows"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",

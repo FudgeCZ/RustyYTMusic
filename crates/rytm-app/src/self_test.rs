@@ -25,7 +25,8 @@ impl SelfTestConfig {
         let mut steps_filter: Option<Vec<String>> = std::env::var("RYTM_SELF_TEST_STEPS")
             .ok()
             .map(|s| s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
-        let mut query = std::env::var("RYTM_SELF_TEST_QUERY").unwrap_or_else(|_| "Shape of You".into());
+        let mut query = std::env::var("RYTM_SELF_TEST_QUERY")
+            .unwrap_or_else(|_| "Ed Sheeran Shape of You".into());
 
         let mut i = 1;
         while i < args.len() {
@@ -125,6 +126,10 @@ enum StepAction {
     AuthModal,
     ContextMenu,
     NarrowWindow,
+    NarrowLibrary,
+    NarrowNowPlaying,
+    NarrowSettings,
+    NarrowZen,
     CzechHome,
     PlaylistView,
 }
@@ -182,6 +187,10 @@ impl SelfTestRunner {
             TestStep { name: "23_context_menu", wait: Duration::from_millis(500), action: StepAction::ContextMenu },
             TestStep { name: "24_czech_home", wait: Duration::from_millis(600), action: StepAction::CzechHome },
             TestStep { name: "25_narrow_960", wait: Duration::from_millis(700), action: StepAction::NarrowWindow },
+            TestStep { name: "25b_narrow_library", wait: Duration::from_millis(600), action: StepAction::NarrowLibrary },
+            TestStep { name: "25c_narrow_np", wait: Duration::from_millis(700), action: StepAction::NarrowNowPlaying },
+            TestStep { name: "25d_narrow_settings", wait: Duration::from_millis(600), action: StepAction::NarrowSettings },
+            TestStep { name: "25e_narrow_zen", wait: Duration::from_millis(700), action: StepAction::NarrowZen },
         ];
 
         let steps = if let Some(filter) = &config.steps_filter {
@@ -498,6 +507,38 @@ pub fn tick(app: &mut App) -> Task<Message> {
                     app.now_playing_open = false;
                     app.route = Route::Home;
                     app.settings.language = AppLanguage::English;
+                    task = window::resize(main_id, Size::new(960.0, 620.0));
+                }
+                StepAction::NarrowLibrary => {
+                    app.now_playing_open = false;
+                    app.library_tab = LibraryTab::Playlists;
+                    app.settings.language = AppLanguage::English;
+                    task = Task::batch([
+                        window::resize(main_id, Size::new(960.0, 620.0)),
+                        app.update(Message::Navigate(Route::Library)),
+                    ]);
+                }
+                StepAction::NarrowNowPlaying => {
+                    app.now_playing_open = true;
+                    app.np_tab = NowPlayingTab::UpNext;
+                    app.anim.now_playing_open_t = 1.0;
+                    app.anim.now_playing_target = 1.0;
+                    app.anim.np_tab_pos = 0.0;
+                    app.anim.np_tab_target = 0.0;
+                    task = window::resize(main_id, Size::new(960.0, 620.0));
+                }
+                StepAction::NarrowSettings => {
+                    app.now_playing_open = false;
+                    app.route = Route::Settings;
+                    app.settings_cat = SettingsCategory::Appearance;
+                    app.settings.language = AppLanguage::English;
+                    task = window::resize(main_id, Size::new(960.0, 620.0));
+                }
+                StepAction::NarrowZen => {
+                    app.now_playing_open = true;
+                    app.zen_mode = true;
+                    app.anim.now_playing_open_t = 1.0;
+                    app.anim.now_playing_target = 1.0;
                     task = window::resize(main_id, Size::new(960.0, 620.0));
                 }
             }

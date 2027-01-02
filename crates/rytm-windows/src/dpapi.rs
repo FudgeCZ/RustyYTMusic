@@ -1,20 +1,39 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
-use windows::Win32::Foundation::LocalFree;
+use std::sync::atomic::{AtomicU64, Ordering};
+use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard guaranteeing Win32 `LocalFree` runs on happy, error, and panic paths.
+struct LocalFreeGuard(*mut core::ffi::c_void);
+
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self.0)));
+            }
+            self.0 = core::ptr::null_mut();
+        }
+    }
+}
+
 /// Encrypts `plaintext` for the current Windows user via DPAPI (`CryptProtectData`).
 pub fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>> {
+    let cb_data = u32::try_from(plaintext.len())
+        .context("DPAPI plaintext exceeds u32::MAX bytes")?;
     let mut input = CRYPT_INTEGER_BLOB {
-        cbData: plaintext.len() as u32,
+        cbData: cb_data,
         pbData: plaintext.as_ptr() as *mut u8,
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
 
     unsafe {
-        CryptProtectData(
+        let res = CryptProtectData(
             &mut input,
             windows_core::w!("RustyYTMusic Session"),
             None,
@@ -22,26 +41,36 @@ pub fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>> {
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
-        )
-        .context("CryptProtectData failed")?;
+        );
+        let _guard = LocalFreeGuard(output.pbData as *mut core::ffi::c_void);
+        res.context("CryptProtectData failed")?;
 
+        if output.pbData.is_null() {
+            if output.cbData == 0 {
+                return Ok(Vec::new());
+            }
+            bail!("CryptProtectData returned null buffer with non-zero length");
+        }
         let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
-        let encrypted = slice.to_vec();
-        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(output.pbData as _)));
-        Ok(encrypted)
+        Ok(slice.to_vec())
     }
 }
 
 /// Decrypts DPAPI ciphertext back to bytes (`CryptUnprotectData`).
 pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>> {
+    if ciphertext.is_empty() {
+        bail!("Cannot decrypt empty DPAPI ciphertext");
+    }
+    let cb_data = u32::try_from(ciphertext.len())
+        .context("DPAPI ciphertext exceeds u32::MAX bytes")?;
     let mut input = CRYPT_INTEGER_BLOB {
-        cbData: ciphertext.len() as u32,
+        cbData: cb_data,
         pbData: ciphertext.as_ptr() as *mut u8,
     };
     let mut output = CRYPT_INTEGER_BLOB::default();
 
     unsafe {
-        CryptUnprotectData(
+        let res = CryptUnprotectData(
             &mut input,
             None,
             None,
@@ -49,13 +78,18 @@ pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>> {
             None,
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut output,
-        )
-        .context("CryptUnprotectData failed")?;
+        );
+        let _guard = LocalFreeGuard(output.pbData as *mut core::ffi::c_void);
+        res.context("Failed to decrypt session cookie: corrupt or invalid DPAPI ciphertext")?;
 
+        if output.pbData.is_null() {
+            if output.cbData == 0 {
+                return Ok(Vec::new());
+            }
+            bail!("CryptUnprotectData returned null buffer with non-zero length");
+        }
         let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize);
-        let decrypted = slice.to_vec();
-        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(output.pbData as _)));
-        Ok(decrypted)
+        Ok(slice.to_vec())
     }
 }
 
@@ -64,7 +98,8 @@ pub fn save_encrypted_cookie(path: &Path, cookie: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     if let Err(e) = std::fs::write(&tmp_path, encrypted) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.into());
@@ -107,5 +142,12 @@ mod tests {
         assert_ne!(enc.as_slice(), secret);
         let dec = dpapi_decrypt(&enc).unwrap();
         assert_eq!(dec.as_slice(), secret);
+    }
+
+    #[test]
+    fn dpapi_rejects_corrupt_ciphertext() {
+        assert!(dpapi_decrypt(&[]).is_err());
+        let err = dpapi_decrypt(b"not-valid-dpapi-blob").unwrap_err();
+        assert!(err.to_string().contains("corrupt or invalid DPAPI ciphertext"));
     }
 }

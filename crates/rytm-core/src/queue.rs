@@ -1,6 +1,8 @@
-use crate::models::{RepeatMode, Track};
+use crate::models::{RepeatMode, SessionState, Track};
 use rand::seq::SliceRandom;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+
+const HISTORY_CAP: usize = 500;
 
 /// Spotify-style 2-tier Playback Queue with YTMusic Autoplay Radio support.
 ///
@@ -16,6 +18,10 @@ pub struct PlaybackQueue {
     pub context_label: Option<String>,
     /// Original ordered context tracks (used to restore order when un-shuffling)
     original_context: Vec<Track>,
+    /// Index of the current track inside `original_context`, when active.
+    current_context_index: Option<usize>,
+    /// Video IDs appended by autoplay radio so un-shuffling preserves queued radio tracks.
+    radio_ids: HashSet<String>,
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub autoplay_radio: bool,
@@ -30,6 +36,8 @@ impl Default for PlaybackQueue {
             context_queue: VecDeque::new(),
             context_label: None,
             original_context: Vec::new(),
+            current_context_index: None,
+            radio_ids: HashSet::new(),
             shuffle: false,
             repeat: RepeatMode::Off,
             autoplay_radio: true,
@@ -38,6 +46,25 @@ impl Default for PlaybackQueue {
 }
 
 impl PlaybackQueue {
+    pub fn original_context(&self) -> &[Track] {
+        &self.original_context
+    }
+
+    pub fn restore_from_session(&mut self, session: &SessionState) {
+        self.current = session.current.clone();
+        self.priority_queue = session.priority_queue.iter().cloned().collect();
+        self.context_queue = session.context_queue.iter().cloned().collect();
+        self.original_context = session.original_context.clone();
+        self.context_label = session.context_label.clone();
+        self.shuffle = session.shuffle;
+        self.repeat = session.repeat;
+        self.radio_ids.clear();
+        self.current_context_index = self
+            .current
+            .as_ref()
+            .and_then(|cur| self.original_context.iter().position(|t| t.video_id == cur.video_id));
+    }
+
     /// Start playing a single track, replacing context queue (keeps explicit priority queue intact like Spotify).
     pub fn play_track(&mut self, track: Track, context_label: Option<String>) {
         if let Some(prev) = self.current.take() {
@@ -46,6 +73,8 @@ impl PlaybackQueue {
         self.current = Some(track);
         self.context_queue.clear();
         self.original_context.clear();
+        self.current_context_index = None;
+        self.radio_ids.clear();
         self.context_label = context_label;
     }
 
@@ -59,18 +88,13 @@ impl PlaybackQueue {
             self.push_history(prev);
         }
 
-        self.original_context = tracks.clone();
+        self.radio_ids.clear();
+        self.original_context = tracks;
         self.context_label = label;
-        let chosen = tracks[idx].clone();
-        self.current = Some(chosen);
+        self.current = Some(self.original_context[idx].clone());
+        self.current_context_index = Some(idx);
 
-        let mut remaining: Vec<Track> = tracks
-            .into_iter()
-            .enumerate()
-            .filter_map(|(i, t)| if i > idx { Some(t) } else { None })
-            .collect();
-
-        if self.shuffle {
+        let remaining = if self.shuffle {
             // In shuffle mode, include tracks before idx as well so the whole playlist shuffles
             let mut all_others: Vec<Track> = self
                 .original_context
@@ -80,8 +104,10 @@ impl PlaybackQueue {
                 .collect();
             let mut rng = rand::rng();
             all_others.shuffle(&mut rng);
-            remaining = all_others;
-        }
+            all_others
+        } else {
+            self.original_context[idx + 1..].to_vec()
+        };
 
         self.context_queue = VecDeque::from(remaining);
     }
@@ -98,19 +124,37 @@ impl PlaybackQueue {
 
     /// Append autoplay/radio tracks to context queue without duplicating existing, queued, or history video IDs.
     pub fn append_radio_tracks(&mut self, tracks: Vec<Track>) {
-        let cur_id = self.current.as_ref().map(|t| t.video_id.as_str());
+        let empty = HashSet::new();
+        self.append_radio_tracks_filtered(tracks, &empty);
+    }
+
+    /// Append autoplay/radio tracks excluding duplicates and any `excluded` video IDs in O(M+N).
+    pub fn append_radio_tracks_filtered(&mut self, tracks: Vec<Track>, excluded: &HashSet<String>) {
+        let mut seen: HashSet<String> = HashSet::with_capacity(
+            1 + self.context_queue.len()
+                + self.priority_queue.len()
+                + self.history.len()
+                + excluded.len(),
+        );
+        if let Some(cur) = &self.current {
+            seen.insert(cur.video_id.clone());
+        }
+        for t in &self.context_queue {
+            seen.insert(t.video_id.clone());
+        }
+        for t in &self.priority_queue {
+            seen.insert(t.video_id.clone());
+        }
+        for t in &self.history {
+            seen.insert(t.video_id.clone());
+        }
+        for id in excluded {
+            seen.insert(id.clone());
+        }
+
         for track in tracks {
-            let dup = cur_id == Some(track.video_id.as_str())
-                || self
-                    .context_queue
-                    .iter()
-                    .any(|t| t.video_id == track.video_id)
-                || self
-                    .priority_queue
-                    .iter()
-                    .any(|t| t.video_id == track.video_id)
-                || self.history.iter().any(|t| t.video_id == track.video_id);
-            if !dup {
+            if seen.insert(track.video_id.clone()) {
+                self.radio_ids.insert(track.video_id.clone());
                 self.context_queue.push_back(track);
             }
         }
@@ -136,9 +180,76 @@ impl PlaybackQueue {
     }
 
     pub fn remove_context(&mut self, index: usize) {
-        if index < self.context_queue.len() {
-            self.context_queue.remove(index);
+        if let Some(removed) = self.context_queue.remove(index) {
+            if self.radio_ids.contains(&removed.video_id) {
+                if !self
+                    .context_queue
+                    .iter()
+                    .any(|t| t.video_id == removed.video_id)
+                {
+                    self.radio_ids.remove(&removed.video_id);
+                }
+            } else {
+                self.remove_from_original_context(&removed.video_id);
+            }
         }
+    }
+
+    fn remove_from_original_context(&mut self, video_id: &str) {
+        let remove_pos = if let Some(cur_idx) = self.current_context_index {
+            self.original_context
+                .iter()
+                .enumerate()
+                .skip(cur_idx + 1)
+                .find(|(_, t)| t.video_id == video_id)
+                .or_else(|| {
+                    self.original_context
+                        .iter()
+                        .enumerate()
+                        .find(|(i, t)| *i != cur_idx && t.video_id == video_id)
+                })
+                .map(|(i, _)| i)
+        } else {
+            self.original_context
+                .iter()
+                .position(|t| t.video_id == video_id)
+        };
+
+        if let Some(pos) = remove_pos {
+            self.original_context.remove(pos);
+            if let Some(cur_idx) = self.current_context_index {
+                if pos < cur_idx {
+                    self.current_context_index = Some(cur_idx - 1);
+                }
+            }
+        }
+    }
+
+    fn find_context_index(&self, video_id: &str, after: Option<usize>) -> Option<usize> {
+        if self.radio_ids.contains(video_id) {
+            return None;
+        }
+        if let Some(i) = after {
+            if self
+                .original_context
+                .get(i + 1)
+                .is_some_and(|t| t.video_id == video_id)
+            {
+                return Some(i + 1);
+            }
+            if let Some((pos, _)) = self
+                .original_context
+                .iter()
+                .enumerate()
+                .skip(i + 1)
+                .find(|(_, t)| t.video_id == video_id)
+            {
+                return Some(pos);
+            }
+        }
+        self.original_context
+            .iter()
+            .position(|t| t.video_id == video_id)
     }
 
     /// Jump directly to a previously played item in `history`.
@@ -155,10 +266,14 @@ impl PlaybackQueue {
             self.context_queue.push_front(skipped);
         }
         self.current = self.history.pop();
+        self.current_context_index = self
+            .current
+            .as_ref()
+            .and_then(|t| self.find_context_index(&t.video_id, None));
         self.current.as_ref()
     }
 
-    /// Jump directly to an item in the priority queue.
+    /// Jump directly to an item in the priority queue without polluting history with skipped items.
     pub fn jump_to_priority(&mut self, index: usize) -> Option<&Track> {
         if index >= self.priority_queue.len() {
             return None;
@@ -166,16 +281,13 @@ impl PlaybackQueue {
         if let Some(prev) = self.current.take() {
             self.push_history(prev);
         }
-        for _ in 0..index {
-            if let Some(skipped) = self.priority_queue.pop_front() {
-                self.push_history(skipped);
-            }
-        }
+        self.priority_queue.drain(..index);
         self.current = self.priority_queue.pop_front();
+        self.current_context_index = None;
         self.current.as_ref()
     }
 
-    /// Jump directly to an item in the context queue.
+    /// Jump directly to an item in the context queue without polluting history with skipped items.
     pub fn jump_to_context(&mut self, index: usize) -> Option<&Track> {
         if index >= self.context_queue.len() {
             return None;
@@ -183,12 +295,23 @@ impl PlaybackQueue {
         if let Some(prev) = self.current.take() {
             self.push_history(prev);
         }
-        for _ in 0..index {
-            if let Some(skipped) = self.context_queue.pop_front() {
-                self.push_history(skipped);
-            }
+        self.context_queue.drain(..index);
+        let next = self.context_queue.pop_front();
+        if let Some(ref track) = next {
+            self.current_context_index = if !self.shuffle {
+                self.current_context_index
+                    .map(|i| i + 1 + index)
+                    .filter(|&cand| {
+                        self.original_context
+                            .get(cand)
+                            .is_some_and(|t| t.video_id == track.video_id)
+                    })
+                    .or_else(|| self.find_context_index(&track.video_id, self.current_context_index))
+            } else {
+                self.find_context_index(&track.video_id, self.current_context_index)
+            };
         }
-        self.current = self.context_queue.pop_front();
+        self.current = next;
         self.current.as_ref()
     }
 
@@ -223,6 +346,7 @@ impl PlaybackQueue {
                 self.push_history(prev);
             }
             self.current = Some(next);
+            self.current_context_index = None;
             return self.current.as_ref();
         }
 
@@ -230,6 +354,7 @@ impl PlaybackQueue {
             if let Some(prev) = self.current.take() {
                 self.push_history(prev);
             }
+            self.current_context_index = self.find_context_index(&next.video_id, self.current_context_index);
             self.current = Some(next);
             return self.current.as_ref();
         }
@@ -247,7 +372,9 @@ impl PlaybackQueue {
                 if let Some(prev) = self.current.take() {
                     self.push_history(prev);
                 }
+                self.radio_ids.clear();
                 self.current = Some(first);
+                self.current_context_index = Some(0);
                 self.context_queue = VecDeque::from(list);
                 return self.current.as_ref();
             } else if self.current.is_some() {
@@ -267,6 +394,7 @@ impl PlaybackQueue {
             if let Some(cur) = self.current.take() {
                 self.context_queue.push_front(cur);
             }
+            self.current_context_index = self.find_context_index(&prev.video_id, None);
             self.current = Some(prev);
             PrevAction::SwitchedTrack
         } else if self.current.is_some() {
@@ -293,28 +421,39 @@ impl PlaybackQueue {
             items.shuffle(&mut rng);
             self.context_queue = VecDeque::from(items);
         } else if !self.original_context.is_empty() {
-            if let Some(cur) = &self.current {
-                if let Some(pos) = self
-                    .original_context
+            // Preserve any radio tracks currently sitting in the context queue.
+            let radio_tail: Vec<Track> = self
+                .context_queue
+                .iter()
+                .filter(|t| self.radio_ids.contains(&t.video_id))
+                .cloned()
+                .collect();
+
+            let mut rest = if let Some(pos) = self
+                .current_context_index
+                .filter(|&i| i < self.original_context.len())
+            {
+                self.original_context[pos + 1..].to_vec()
+            } else {
+                // Current track came from priority/radio queue: keep remaining original context
+                // items not already played, current, or queued in priority.
+                let mut skip: HashSet<&str> = self
+                    .history
                     .iter()
-                    .position(|t| t.video_id == cur.video_id)
-                {
-                    let rest: Vec<Track> = self.original_context[pos + 1..].to_vec();
-                    self.context_queue = VecDeque::from(rest);
-                } else {
-                    // Current track came from priority/radio queue: keep remaining original context
-                    // items not already in history in their original order.
-                    let played: std::collections::HashSet<&str> =
-                        self.history.iter().map(|t| t.video_id.as_str()).collect();
-                    let rest: Vec<Track> = self
-                        .original_context
-                        .iter()
-                        .filter(|t| !played.contains(t.video_id.as_str()))
-                        .cloned()
-                        .collect();
-                    self.context_queue = VecDeque::from(rest);
+                    .chain(self.priority_queue.iter())
+                    .map(|t| t.video_id.as_str())
+                    .collect();
+                if let Some(cur) = &self.current {
+                    skip.insert(cur.video_id.as_str());
                 }
-            }
+                self.original_context
+                    .iter()
+                    .filter(|t| !skip.contains(t.video_id.as_str()))
+                    .cloned()
+                    .collect()
+            };
+            rest.extend(radio_tail);
+            self.context_queue = VecDeque::from(rest);
         }
     }
 
@@ -333,8 +472,9 @@ impl PlaybackQueue {
 
     fn push_history(&mut self, track: Track) {
         self.history.push(track);
-        if self.history.len() > 100 {
-            self.history.remove(0);
+        if self.history.len() > HISTORY_CAP {
+            let overflow = self.history.len() - HISTORY_CAP;
+            self.history.drain(..overflow);
         }
     }
 }
@@ -503,5 +643,73 @@ mod tests {
         q.set_shuffle(false);
         let ids: Vec<&str> = q.context_queue.iter().map(|t| t.video_id.as_str()).collect();
         assert_eq!(ids, vec!["2", "3"]);
+    }
+
+    #[test]
+    fn jump_to_context_and_priority_do_not_pollute_history() {
+        let mut q = PlaybackQueue::default();
+        q.play_context(
+            vec![
+                dummy_track("1"),
+                dummy_track("2"),
+                dummy_track("3"),
+                dummy_track("4"),
+            ],
+            0,
+            None,
+        );
+        q.jump_to_context(2); // jump from 1 directly to 4 (skipping 2, 3)
+        assert_eq!(q.current.as_ref().unwrap().video_id, "4");
+        let hist: Vec<&str> = q.history.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(hist, vec!["1"]);
+
+        q.add_to_queue(dummy_track("P1"));
+        q.add_to_queue(dummy_track("P2"));
+        q.add_to_queue(dummy_track("P3"));
+        q.jump_to_priority(2); // jump from 4 directly to P3 (skipping P1, P2)
+        assert_eq!(q.current.as_ref().unwrap().video_id, "P3");
+        let hist: Vec<&str> = q.history.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(hist, vec!["1", "4"]);
+    }
+
+    #[test]
+    fn unshuffle_handles_duplicates_removals_and_radio_tracks() {
+        let mut q = PlaybackQueue::default();
+        // Duplicate "A" at index 0 and index 2; start playing second "A"
+        q.play_context(
+            vec![
+                dummy_track("A"),
+                dummy_track("B"),
+                dummy_track("A"),
+                dummy_track("C"),
+                dummy_track("D"),
+            ],
+            2,
+            None,
+        );
+        q.remove_context(0); // removes "C" from context_queue and original_context
+        q.append_radio_tracks(vec![dummy_track("R1")]);
+        q.set_shuffle(true);
+        q.set_shuffle(false);
+        let ids: Vec<&str> = q.context_queue.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["D", "R1"]);
+
+        let mut excluded = HashSet::new();
+        excluded.insert("R2".to_string());
+        q.append_radio_tracks_filtered(vec![dummy_track("R2"), dummy_track("R3")], &excluded);
+        let ids: Vec<&str> = q.context_queue.iter().map(|t| t.video_id.as_str()).collect();
+        assert_eq!(ids, vec!["D", "R1", "R3"]);
+    }
+
+    #[test]
+    fn history_cap_allows_over_100_items_up_to_500() {
+        let mut q = PlaybackQueue::default();
+        let tracks: Vec<Track> = (0..520).map(|i| dummy_track(&format!("t{i}"))).collect();
+        q.play_context(tracks, 0, None);
+        for _ in 0..515 {
+            q.next_track(false);
+        }
+        assert_eq!(q.history.len(), 500);
+        assert_eq!(q.history.first().unwrap().video_id, "t15");
     }
 }

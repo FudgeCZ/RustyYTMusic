@@ -5,5 +5,5 @@ pub mod queue;
 
 pub use db::Database;
 pub use models::*;
-pub use paths::AppPaths;
+pub use paths::{AppPaths, sanitize_media_id};
 pub use queue::PlaybackQueue;

@@ -5,22 +5,87 @@ use crate::message::{ActivePopover, ContextMenuTarget, LibraryTab, Message, Rout
 use crate::theme::{self, Palette, SPOTIFY_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY};
 use iced::border::Radius;
 use iced::widget::{
-    button, column, container, image, mouse_area, row, rule, scrollable, space, text,
+    button, column, container, image, mouse_area, row, rule, scrollable, space, text, tooltip,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length};
-use rytm_core::PlaylistSummary;
+use rytm_core::{AppLanguage, PlaylistSummary};
+use std::collections::HashSet;
+use std::time::Duration;
+
+fn tip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<String>,
+    pos: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(
+            text(label.into())
+                .size(11.5)
+                .font(theme::font_medium())
+                .color(TEXT_PRIMARY),
+        )
+        .padding([4, 9])
+        .style(theme::popover_style),
+        pos,
+    )
+    .gap(8.0)
+    .delay(Duration::from_millis(380))
+    .into()
+}
+
+fn is_liked_alias(pl: &PlaylistSummary) -> bool {
+    pl.id == "VLLM"
+        || pl.id == "LM"
+        || pl.id == "VLLM_LOCAL"
+        || pl.title.eq_ignore_ascii_case("Liked Music")
+        || pl.title.eq_ignore_ascii_case("Liked Songs")
+}
+
+fn localized_pl_subtitle(lang: AppLanguage, raw: &str) -> String {
+    if lang == AppLanguage::Czech {
+        if raw.eq_ignore_ascii_case("Auto playlist") {
+            return "Automatický playlist".to_string();
+        }
+        if let Some(num) = raw.strip_suffix(" tracks").or_else(|| raw.strip_suffix(" songs")) {
+            if let Ok(n) = num.trim().replace(',', "").parse::<usize>() {
+                return i18n::tracks_label(lang, n);
+            }
+        }
+        if let Some(num) = raw.strip_suffix(" track").or_else(|| raw.strip_suffix(" song")) {
+            if let Ok(n) = num.trim().replace(',', "").parse::<usize>() {
+                return i18n::tracks_label(lang, n);
+            }
+        }
+    }
+    raw.to_string()
+}
 
 /// Clean 2-card Material 3 / Spotify Desktop left sidebar:
-/// - Top card: Primary navigation (`Home`, `Explore`, `Library`) with tonal M3 active pill.
-/// - Bottom card: Collections (`Liked Songs`, `Offline`, `Pinned`, Playlists) with real cover
-///   thumbnails, helpful empty state, and a subtle account status pill pinned at the bottom.
+/// - Top card: Toggle + Primary navigation (`Home`, `Explore`, `Library`, `Recap`) with tonal M3 active pill.
+/// - Bottom card: Collections (`Liked Songs`, `Offline`, deduped `Pinned`, deduped `Playlists`) + account footer.
 pub fn view(app: &App) -> Element<'_, Message> {
     let pal = app.palette();
-    let s = i18n::tr(app.settings.language);
+    let lang = app.settings.language;
+    let is_cs = lang == AppLanguage::Czech;
+    let s = i18n::tr(lang);
     let collapsed = app.settings.sidebar_collapsed;
-    let width = if collapsed { 80.0 } else { 248.0 };
+    let width = if collapsed { 84.0 } else { 248.0 };
 
-    // ---- Card 1: Primary Navigation ----
+    // Deduplicate pinned IDs & skip remote Liked Music alias so nothing renders twice.
+    let pinned_ids: HashSet<&str> = app.pinned_playlists.iter().map(|p| p.id.as_str()).collect();
+    let non_pinned_local: Vec<&PlaylistSummary> = app
+        .local_playlists
+        .iter()
+        .filter(|p| !pinned_ids.contains(p.id.as_str()) && !is_liked_alias(p))
+        .collect();
+    let non_pinned_remote: Vec<&PlaylistSummary> = app
+        .remote_playlists
+        .iter()
+        .filter(|p| !pinned_ids.contains(p.id.as_str()) && !is_liked_alias(p))
+        .collect();
+
+    // ---- Card 1: Toggle (consistent top-left position!) + Primary Navigation ----
     let is_home = !app.now_playing_open && app.route == Route::Home;
     let is_explore = !app.now_playing_open && app.route == Route::Explore;
     let is_library = !app.now_playing_open && app.route == Route::Library;
@@ -34,19 +99,39 @@ pub fn view(app: &App) -> Element<'_, Message> {
         }
     };
 
+    let toggle_btn = tip(
+        button(
+            container(icons::sidebar_toggle(16.0, TEXT_SECONDARY))
+                .width(if collapsed {
+                    Length::Fill
+                } else {
+                    Length::Fixed(34.0)
+                })
+                .height(Length::Fixed(28.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center),
+        )
+        .on_press(Message::ToggleSidebar)
+        .style(theme::ghost_button_style)
+        .padding(0)
+        .width(if collapsed {
+            Length::Fill
+        } else {
+            Length::Fixed(34.0)
+        }),
+        if collapsed {
+            if is_cs { "Rozbalit postranní panel" } else { "Expand sidebar" }
+        } else if is_cs {
+            "Sbalit postranní panel"
+        } else {
+            "Collapse sidebar"
+        },
+        tooltip::Position::Right,
+    );
+
     let nav_card_body = if collapsed {
         column![
-            button(
-                container(icons::sidebar_toggle(17.0, TEXT_SECONDARY))
-                    .width(Length::Fill)
-                    .height(28)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            )
-            .on_press(Message::ToggleSidebar)
-            .style(theme::ghost_button_style)
-            .padding(0)
-            .width(Length::Fill),
+            toggle_btn,
             nav_item(collapsed, pal, icons::home(19.0, icon_color(is_home)), s.home, Route::Home, is_home),
             nav_item(collapsed, pal, icons::compass(19.0, icon_color(is_explore)), s.explore, Route::Explore, is_explore),
             nav_item(collapsed, pal, icons::library(19.0, icon_color(is_library)), s.library, Route::Library, is_library),
@@ -55,6 +140,17 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .spacing(4)
     } else {
         column![
+            row![
+                toggle_btn,
+                text(if is_cs { "Navigace" } else { "Navigation" })
+                    .size(11.5)
+                    .font(theme::font_semibold())
+                    .color(TEXT_MUTED),
+                space::horizontal(),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .padding([0, 4]),
             nav_item(collapsed, pal, icons::home(19.0, icon_color(is_home)), s.home, Route::Home, is_home),
             nav_item(collapsed, pal, icons::compass(19.0, icon_color(is_explore)), s.explore, Route::Explore, is_explore),
             nav_item(collapsed, pal, icons::library(19.0, icon_color(is_library)), s.library, Route::Library, is_library),
@@ -68,43 +164,72 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .padding(8)
         .width(Length::Fill);
 
+    let liked_active = !app.now_playing_open && app.route == Route::Playlist("VLLM".into());
+    let offline_active = !app.now_playing_open
+        && app.route == Route::Library
+        && app.library_tab == LibraryTab::Offline;
+
+    let acct_name = if app.account.signed_in {
+        app.account
+            .display_name
+            .clone()
+            .unwrap_or_else(|| if is_cs { "Účet Google".into() } else { "Google Account".into() })
+    } else {
+        s.sign_in.to_string()
+    };
+
     // ---- Card 2: Collections & Playlists ----
     let collections_card: Element<'_, Message> = if collapsed {
-        let plus_btn = button(
-            container(icons::plus(16.0, TEXT_SECONDARY))
-                .width(42)
-                .height(34)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center),
-        )
-        .on_press(Message::SetPopover(ActivePopover::CreateLocalPlaylist))
-        .style(theme::ghost_button_style)
-        .padding(0);
+        let plus_btn = tip(
+            button(
+                container(icons::plus(16.0, TEXT_SECONDARY))
+                    .width(42)
+                    .height(34)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center),
+            )
+            .on_press(Message::SetPopover(ActivePopover::CreateLocalPlaylist))
+            .style(theme::ghost_button_style)
+            .padding(0),
+            if is_cs { "Nový playlist" } else { "New playlist" },
+            tooltip::Position::Right,
+        );
 
-        let liked_active = !app.now_playing_open && app.route == Route::Playlist("VLLM".into());
-        let liked_tile = button(
-            container(icons::heart_filled(16.0, TEXT_PRIMARY))
-                .width(42)
-                .height(42)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(theme::liked_badge_style),
-        )
-        .on_press(Message::OpenPlaylist("VLLM".into()))
-        .style(theme::m3_nav_button_style(liked_active, pal))
-        .padding(4);
+        let liked_tile = tip(
+            button(
+                container(icons::heart_filled(16.0, TEXT_PRIMARY))
+                    .width(42)
+                    .height(42)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(theme::liked_badge_style),
+            )
+            .on_press(Message::OpenPlaylist("VLLM".into()))
+            .style(theme::m3_nav_button_style(liked_active, pal))
+            .padding(4),
+            if app.liked_songs.is_empty() {
+                s.liked_songs.to_string()
+            } else {
+                format!("{} • {}", s.liked_songs, i18n::tracks_label(lang, app.liked_songs.len()))
+            },
+            tooltip::Position::Right,
+        );
 
-        let offline_tile = button(
-            container(icons::download(16.0, TEXT_PRIMARY))
-                .width(42)
-                .height(42)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(theme::offline_badge_style),
-        )
-        .on_press(Message::SelectLibraryTab(LibraryTab::Offline))
-        .style(theme::m3_nav_button_style(false, pal))
-        .padding(4);
+        let offline_tile = tip(
+            button(
+                container(icons::download(16.0, TEXT_PRIMARY))
+                    .width(42)
+                    .height(42)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .style(theme::offline_badge_style),
+            )
+            .on_press(Message::SelectLibraryTab(LibraryTab::Offline))
+            .style(theme::m3_nav_button_style(offline_active, pal))
+            .padding(4),
+            format!("{} • {}", s.offline, i18n::tracks_label(lang, app.offline_tracks.len())),
+            tooltip::Position::Right,
+        );
 
         let mut rail_pls = column![liked_tile, offline_tile]
             .spacing(6)
@@ -113,18 +238,57 @@ pub fn view(app: &App) -> Element<'_, Message> {
         for pl in app
             .pinned_playlists
             .iter()
-            .chain(app.local_playlists.iter())
-            .chain(app.remote_playlists.iter())
-            .take(12)
+            .filter(|p| !is_liked_alias(p))
+            .chain(non_pinned_local.iter().copied())
+            .chain(non_pinned_remote.iter().copied())
         {
             let active = !app.now_playing_open && app.route == Route::Playlist(pl.id.clone());
-            rail_pls = rail_pls.push(
+            let rail_item = mouse_area(
                 button(playlist_thumb(app, pl, 42.0, pal))
                     .on_press(Message::OpenPlaylist(pl.id.clone()))
                     .style(theme::m3_nav_button_style(active, pal))
                     .padding(4),
-            );
+            )
+            .on_right_press(Message::OpenContextMenu(ContextMenuTarget::Playlist(
+                pl.clone(),
+            )));
+            rail_pls = rail_pls.push(tip(rail_item, pl.title.clone(), tooltip::Position::Right));
         }
+
+        let collapsed_account = tip(
+            button(
+                container(icons::user(
+                    15.0,
+                    if app.account.signed_in {
+                        pal.m3.on_primary_container
+                    } else {
+                        TEXT_SECONDARY
+                    },
+                ))
+                .width(38)
+                .height(38)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba(
+                        pal.m3.primary_container.r,
+                        pal.m3.primary_container.g,
+                        pal.m3.primary_container.b,
+                        if app.account.signed_in { 0.80 } else { 0.42 },
+                    ))),
+                    border: Border {
+                        radius: Radius::from(19.0),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            )
+            .on_press(Message::SetPopover(ActivePopover::AuthModal))
+            .style(theme::ghost_button_style)
+            .padding(2),
+            acct_name,
+            tooltip::Position::Right,
+        );
 
         container(
             column![
@@ -136,6 +300,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
                         .height(Length::Fill)
                         .width(Length::Fill),
                 ),
+                rule::horizontal(1).style(theme::hairline_rule_style),
+                container(collapsed_account)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
             ]
             .spacing(8)
             .align_x(Alignment::Center),
@@ -146,69 +314,58 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .height(Length::Fill)
         .into()
     } else {
-        // Header row: Collapse toggle + "Collections" label + circular tonal "+" button
+        // Header row: "Collections" label + circular tonal "+" button
         let header = row![
-            button(
-                container(icons::sidebar_toggle(15.0, TEXT_SECONDARY))
-                    .width(28)
-                    .height(28)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            )
-            .on_press(Message::ToggleSidebar)
-            .style(theme::ghost_button_style)
-            .padding(0),
-            text(if app.settings.language == rytm_core::AppLanguage::Czech {
-                "Sbírky"
-            } else {
-                "Collections"
-            })
-            .size(13)
-            .font(theme::font_semibold())
-            .color(TEXT_SECONDARY),
+            text(if is_cs { "Sbírky" } else { "Collections" })
+                .size(13)
+                .font(theme::font_semibold())
+                .color(TEXT_SECONDARY),
             space::horizontal(),
-            button(
-                container(icons::plus(14.0, pal.m3.on_primary_container))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
-            )
-            .on_press(Message::SetPopover(ActivePopover::CreateLocalPlaylist))
-            .width(Length::Fixed(28.0))
-            .height(Length::Fixed(28.0))
-            .style(move |_, status| {
-                let hovered = matches!(status, button::Status::Hovered);
-                button::Style {
-                    background: Some(Background::Color(Color::from_rgba(
-                        pal.m3.secondary_container.r,
-                        pal.m3.secondary_container.g,
-                        pal.m3.secondary_container.b,
-                        if hovered { 0.95 } else { 0.65 },
-                    ))),
-                    text_color: pal.m3.on_primary_container,
-                    border: Border {
-                        radius: Radius::from(14.0),
+            tip(
+                button(
+                    container(icons::plus(14.0, pal.m3.on_primary_container))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::Center),
+                )
+                .on_press(Message::SetPopover(ActivePopover::CreateLocalPlaylist))
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(28.0))
+                .style(move |_, status| {
+                    let hovered = matches!(status, button::Status::Hovered);
+                    button::Style {
+                        background: Some(Background::Color(Color::from_rgba(
+                            pal.m3.secondary_container.r,
+                            pal.m3.secondary_container.g,
+                            pal.m3.secondary_container.b,
+                            if hovered { 0.95 } else { 0.65 },
+                        ))),
+                        text_color: pal.m3.on_primary_container,
+                        border: Border {
+                            radius: Radius::from(14.0),
+                            ..Default::default()
+                        },
                         ..Default::default()
-                    },
-                    ..Default::default()
-                }
-            })
-            .padding(0),
+                    }
+                })
+                .padding(0),
+                if is_cs { "Nový playlist" } else { "New playlist" },
+                tooltip::Position::Top,
+            ),
         ]
         .spacing(6)
         .align_y(Alignment::Center)
-        .padding([2, 4]);
+        .padding([4, 6]);
 
-        let liked_active = !app.now_playing_open && app.route == Route::Playlist("VLLM".into());
         let liked_sub = if app.liked_songs.is_empty() {
-            if app.settings.language == rytm_core::AppLanguage::Czech {
-                "Playlist".to_string()
+            if is_cs {
+                "Automatický playlist".to_string()
             } else {
-                "Playlist".to_string()
+                "Auto playlist".to_string()
             }
         } else {
-            format!("{}", app.liked_songs.len())
+            i18n::tracks_label(lang, app.liked_songs.len())
         };
         let liked_btn = button(
             row![
@@ -244,14 +401,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         .padding([6, 8])
         .width(Length::Fill);
 
-        let offline_active = !app.now_playing_open
-            && app.route == Route::Library
-            && app.library_tab == LibraryTab::Offline;
-        let offline_label = if app.settings.language == rytm_core::AppLanguage::Czech {
-            format!("{} skladeb", app.offline_tracks.len())
-        } else {
-            format!("{} tracks", app.offline_tracks.len())
-        };
+        let offline_label = i18n::tracks_label(lang, app.offline_tracks.len());
         let offline_btn = button(
             row![
                 container(icons::download(15.0, TEXT_PRIMARY))
@@ -292,7 +442,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
 
         let mut pl_list = column![liked_btn, offline_btn].spacing(4);
 
-        if !app.pinned_playlists.is_empty() {
+        let pinned_visible: Vec<&PlaylistSummary> = app
+            .pinned_playlists
+            .iter()
+            .filter(|p| !is_liked_alias(p))
+            .collect();
+        if !pinned_visible.is_empty() {
             pl_list = pl_list.push(
                 container(
                     row![
@@ -312,12 +467,12 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     left: 8.0,
                 }),
             );
-            for pl in &app.pinned_playlists {
-                pl_list = pl_list.push(playlist_row(app, pl, pal, true));
+            for pl in pinned_visible {
+                pl_list = pl_list.push(playlist_row(app, pl, pal, true, lang));
             }
         }
 
-        let has_playlists = !app.local_playlists.is_empty() || !app.remote_playlists.is_empty();
+        let has_playlists = !non_pinned_local.is_empty() || !non_pinned_remote.is_empty();
         if has_playlists {
             pl_list = pl_list.push(
                 container(
@@ -333,26 +488,21 @@ pub fn view(app: &App) -> Element<'_, Message> {
                     left: 8.0,
                 }),
             );
-            for pl in app.local_playlists.iter().chain(app.remote_playlists.iter()) {
-                pl_list = pl_list.push(playlist_row(app, pl, pal, false));
+            for pl in non_pinned_local.into_iter().chain(non_pinned_remote.into_iter()) {
+                pl_list = pl_list.push(playlist_row(app, pl, pal, false, lang));
             }
-        } else {
-            // Subtle helpful CTA card instead of dead empty black space!
-            let hint_title = if app.settings.language == rytm_core::AppLanguage::Czech {
+        } else if app.pinned_playlists.is_empty() {
+            let hint_title = if is_cs {
                 "Vytvořte první playlist"
             } else {
                 "Create your first playlist"
             };
-            let hint_sub = if app.settings.language == rytm_core::AppLanguage::Czech {
+            let hint_sub = if is_cs {
                 "Ukládejte si skladby lokálně nebo se přihlaste pro synchronizaci."
             } else {
                 "Save songs offline locally or sign in to sync YouTube Music."
             };
-            let cta_label = if app.settings.language == rytm_core::AppLanguage::Czech {
-                "Nový playlist"
-            } else {
-                "New Playlist"
-            };
+            let cta_label = if is_cs { "Nový playlist" } else { "New Playlist" };
             pl_list = pl_list.push(space::vertical().height(Length::Fixed(10.0))).push(
                 container(
                     column![
@@ -419,22 +569,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
             );
         }
 
-        // Bottom account / status chip inside Collections card
-        let acct_name = if app.account.signed_in {
-            app.account
-                .display_name
-                .clone()
-                .unwrap_or_else(|| "Google Account".into())
-        } else {
-            s.sign_in.to_string()
-        };
         let acct_sub = if app.account.signed_in {
-            if app.settings.language == rytm_core::AppLanguage::Czech {
-                "Přihlášeno"
-            } else {
-                "Synced"
-            }
-        } else if app.settings.language == rytm_core::AppLanguage::Czech {
+            if is_cs { "Přihlášeno" } else { "Synced" }
+        } else if is_cs {
             "Anonymní režim"
         } else {
             "Browse anonymously"
@@ -571,8 +708,10 @@ fn playlist_row<'a>(
     pl: &PlaylistSummary,
     pal: Palette,
     is_pinned: bool,
+    lang: AppLanguage,
 ) -> Element<'a, Message> {
     let active = !app.now_playing_open && app.route == Route::Playlist(pl.id.clone());
+    let sub = localized_pl_subtitle(lang, &pl.subtitle);
     mouse_area(
         button(
             row![
@@ -602,7 +741,7 @@ fn playlist_row<'a>(
                         } else {
                             container(space::horizontal().width(0))
                         },
-                        text(theme::truncate_ellipsis(&pl.subtitle, 24))
+                        text(theme::truncate_ellipsis(&sub, 24))
                             .size(11)
                             .wrapping(text::Wrapping::None)
                             .color(TEXT_MUTED),
@@ -639,7 +778,7 @@ fn nav_item<'a>(
         column![
             icon_el,
             text(label)
-                .size(9.5)
+                .size(10.5)
                 .wrapping(text::Wrapping::None)
                 .font(if active {
                     theme::font_semibold()
@@ -676,10 +815,15 @@ fn nav_item<'a>(
         .align_y(Alignment::Center)
         .into()
     };
-    button(content)
+    let btn = button(content)
         .on_press(Message::Navigate(target))
         .style(theme::m3_nav_button_style(active, pal))
-        .padding(if collapsed { [10, 2] } else { [9, 12] })
-        .width(Length::Fill)
-        .into()
+        .padding(if collapsed { [9, 1] } else { [9, 12] })
+        .width(Length::Fill);
+
+    if collapsed {
+        tip(btn, label, tooltip::Position::Right)
+    } else {
+        btn.into()
+    }
 }

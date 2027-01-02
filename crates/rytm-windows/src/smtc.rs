@@ -1,5 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rytm_core::RepeatMode;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -37,13 +39,59 @@ pub struct SmtcMetadata {
     pub thumbnail_bytes: Option<Vec<u8>>,
 }
 
+struct ThumbJob {
+    generation: u64,
+    bytes: Vec<u8>,
+}
+
+struct ThumbWorkerState {
+    generation: u64,
+    pending: Option<ThumbJob>,
+    shutdown: bool,
+}
+
 pub struct SmtcController {
     controls: SystemMediaTransportControls,
+    token_button: Option<i64>,
+    token_seek: Option<i64>,
+    token_shuffle: Option<i64>,
+    token_repeat: Option<i64>,
+    thumb_shared: Arc<(Mutex<ThumbWorkerState>, Condvar)>,
+}
+
+impl Drop for SmtcController {
+    fn drop(&mut self) {
+        {
+            let mut st = self
+                .thumb_shared
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            st.pending = None;
+            self.thumb_shared.1.notify_all();
+        }
+        if let Some(tok) = self.token_button.take() {
+            let _ = self.controls.RemoveButtonPressed(tok);
+        }
+        if let Some(tok) = self.token_seek.take() {
+            let _ = self.controls.RemovePlaybackPositionChangeRequested(tok);
+        }
+        if let Some(tok) = self.token_shuffle.take() {
+            let _ = self.controls.RemoveShuffleEnabledChangeRequested(tok);
+        }
+        if let Some(tok) = self.token_repeat.take() {
+            let _ = self.controls.RemoveAutoRepeatModeChangeRequested(tok);
+        }
+    }
 }
 
 impl SmtcController {
     /// Attaches WinRT SMTC to the main window HWND and registers all OS/FluentFlyout callbacks.
     pub fn attach(hwnd_raw: isize) -> Result<(Self, mpsc::UnboundedReceiver<SmtcCommand>)> {
+        if hwnd_raw == 0 {
+            bail!("Cannot attach SMTC to null HWND (0)");
+        }
         let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
         let interop: ISystemMediaTransportControlsInterop =
             factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()
@@ -66,7 +114,7 @@ impl SmtcController {
         let (tx, rx) = mpsc::unbounded_channel();
 
         // ButtonPressed (Play/Pause/Next/Previous/Stop)
-        {
+        let token_button = {
             let tx = tx.clone();
             let handler = TypedEventHandler::<
                 SystemMediaTransportControls,
@@ -91,11 +139,11 @@ impl SmtcController {
                 }
                 Ok(())
             });
-            let _ = controls.ButtonPressed(&handler);
-        }
+            controls.ButtonPressed(&handler).ok()
+        };
 
         // PlaybackPositionChangeRequested (scrubbing from FluentFlyout / Windows)
-        {
+        let token_seek = {
             let tx = tx.clone();
             let handler = TypedEventHandler::<
                 SystemMediaTransportControls,
@@ -110,11 +158,11 @@ impl SmtcController {
                 }
                 Ok(())
             });
-            let _ = controls.PlaybackPositionChangeRequested(&handler);
-        }
+            controls.PlaybackPositionChangeRequested(&handler).ok()
+        };
 
         // ShuffleEnabledChangeRequested
-        {
+        let token_shuffle = {
             let tx = tx.clone();
             let handler = TypedEventHandler::<
                 SystemMediaTransportControls,
@@ -127,11 +175,11 @@ impl SmtcController {
                 }
                 Ok(())
             });
-            let _ = controls.ShuffleEnabledChangeRequested(&handler);
-        }
+            controls.ShuffleEnabledChangeRequested(&handler).ok()
+        };
 
         // AutoRepeatModeChangeRequested
-        {
+        let token_repeat = {
             let tx = tx.clone();
             let handler = TypedEventHandler::<
                 SystemMediaTransportControls,
@@ -149,11 +197,69 @@ impl SmtcController {
                 }
                 Ok(())
             });
-            let _ = controls.AutoRepeatModeChangeRequested(&handler);
-        }
+            controls.AutoRepeatModeChangeRequested(&handler).ok()
+        };
+
+        let thumb_shared = Arc::new((
+            Mutex::new(ThumbWorkerState {
+                generation: 0,
+                pending: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = thumb_shared.clone();
+        let worker_controls = controls.clone();
+        thread::Builder::new()
+            .name("rytm-smtc-thumb".into())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let mut st = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !st.shutdown && st.pending.is_none() {
+                            st = worker_shared.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if st.shutdown {
+                            break;
+                        }
+                        st.pending.take()
+                    };
+                    let Some(job) = job else { continue };
+                    let thumb = create_stream_thumbnail(&job.bytes);
+
+                    let still_current = {
+                        let st = worker_shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        !st.shutdown && st.generation == job.generation
+                    };
+                    if !still_current {
+                        continue;
+                    }
+                    if let Ok(updater) = worker_controls.DisplayUpdater() {
+                        if let Some(t) = thumb {
+                            let _ = updater.SetThumbnail(&t);
+                        } else {
+                            let _ = updater.SetThumbnail(None);
+                        }
+                        if let Err(e) = updater.Update() {
+                            warn!("SMTC DisplayUpdater::Update (thumbnail) failed: {e}");
+                        }
+                    }
+                }
+            })
+            .ok();
 
         debug!("WinRT SMTC attached to HWND {hwnd_raw}");
-        Ok((Self { controls }, rx))
+        Ok((
+            Self {
+                controls,
+                token_button,
+                token_seek,
+                token_shuffle,
+                token_repeat,
+                thumb_shared,
+            },
+            rx,
+        ))
     }
 
     pub fn set_metadata(&self, meta: &SmtcMetadata) {
@@ -167,17 +273,27 @@ impl SmtcController {
             let _ = music.SetAlbumTitle(&HSTRING::from(&meta.album));
         }
 
-        if let Some(bytes) = &meta.thumbnail_bytes {
-            if let Some(thumb) = create_stream_thumbnail(bytes) {
-                let _ = updater.SetThumbnail(&thumb);
-            } else {
-                let _ = updater.SetThumbnail(None);
-            }
-        } else {
-            let _ = updater.SetThumbnail(None);
-        }
+        // Clear any prior thumbnail synchronously without blocking on StoreAsync().join().
+        let _ = updater.SetThumbnail(None);
         if let Err(e) = updater.Update() {
             warn!("SMTC DisplayUpdater::Update failed: {e}");
+        }
+
+        // Offload stream encoding + async WinRT joins to the dedicated background helper thread.
+        let mut st = self
+            .thumb_shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        if let Some(bytes) = &meta.thumbnail_bytes {
+            st.pending = Some(ThumbJob {
+                generation: st.generation,
+                bytes: bytes.clone(),
+            });
+            self.thumb_shared.1.notify_one();
+        } else {
+            st.pending = None;
         }
     }
 
@@ -208,10 +324,14 @@ impl SmtcController {
         };
         let zero = TimeSpan { Duration: 0 };
         let pos = TimeSpan {
-            Duration: (position_ms as i64).saturating_mul(10_000),
+            Duration: i64::try_from(position_ms)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(10_000),
         };
         let end = TimeSpan {
-            Duration: (duration_ms.max(position_ms) as i64).saturating_mul(10_000),
+            Duration: i64::try_from(duration_ms.max(position_ms))
+                .unwrap_or(i64::MAX)
+                .saturating_mul(10_000),
         };
         let _ = props.SetStartTime(zero);
         let _ = props.SetMinSeekTime(zero);
@@ -226,9 +346,9 @@ fn create_stream_thumbnail(bytes: &[u8]) -> Option<RandomAccessStreamReference> 
     let stream = InMemoryRandomAccessStream::new().ok()?;
     let writer = DataWriter::CreateDataWriter(&stream).ok()?;
     writer.WriteBytes(bytes).ok()?;
-    let _ = writer.StoreAsync().ok()?.join();
-    let _ = writer.FlushAsync().ok()?.join();
-    let _ = writer.DetachStream();
-    let _ = stream.Seek(0);
+    let _ = writer.StoreAsync().ok()?.join().ok()?;
+    let _ = writer.FlushAsync().ok()?.join().ok()?;
+    writer.DetachStream().ok()?;
+    stream.Seek(0).ok()?;
     RandomAccessStreamReference::CreateFromStream(&stream).ok()
 }

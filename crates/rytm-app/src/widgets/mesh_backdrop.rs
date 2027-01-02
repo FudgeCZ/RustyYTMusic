@@ -12,6 +12,7 @@ pub struct MeshBackdrop {
     phase: f32,
     intensity: f32,
     bass_energy: f32,
+    animated: bool,
 }
 
 impl MeshBackdrop {
@@ -21,11 +22,19 @@ impl MeshBackdrop {
             phase,
             intensity: intensity.clamp(0.0, 1.0),
             bass_energy: bass_energy.clamp(0.0, 1.0),
+            animated: true,
         }
     }
 
+    pub fn animated(mut self, animated: bool) -> Self {
+        self.animated = animated;
+        self
+    }
+
     pub fn view<Message: 'static>(self) -> Element<'static, Message> {
-        let handle = cached_mesh_handle(self.base_color, self.phase, self.intensity, self.bass_energy);
+        let phase = if self.animated { self.phase } else { 0.0 };
+        let bass = if self.animated { self.bass_energy } else { 0.0 };
+        let handle = cached_mesh_handle(self.base_color, phase, self.intensity, bass);
         image::Image::new(handle)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -44,6 +53,7 @@ pub struct BassAura {
     size: f32,
     bass_energy: f32,
     intensity: f32,
+    animated: bool,
 }
 
 impl BassAura {
@@ -53,12 +63,19 @@ impl BassAura {
             size,
             bass_energy: bass_energy.clamp(0.0, 1.0),
             intensity: intensity.clamp(0.0, 1.0),
+            animated: true,
         }
+    }
+
+    pub fn animated(mut self, animated: bool) -> Self {
+        self.animated = animated;
+        self
     }
 
     pub fn view<Message: 'static>(self) -> Element<'static, Message> {
         let s = self.size;
-        let handle = cached_aura_handle(self.color, self.bass_energy, self.intensity);
+        let bass = if self.animated { self.bass_energy } else { 0.0 };
+        let handle = cached_aura_handle(self.color, bass, self.intensity);
         image::Image::new(handle)
             .width(Length::Fixed(s))
             .height(Length::Fixed(s))
@@ -83,10 +100,20 @@ struct CachedAura {
 
 static MESH_CACHE: OnceLock<Mutex<Vec<CachedMesh>>> = OnceLock::new();
 static AURA_CACHE: OnceLock<Mutex<Vec<CachedAura>>> = OnceLock::new();
-const CACHE_CAPACITY: usize = 4;
+const CACHE_CAPACITY: usize = 12;
 
 fn q8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Deterministic Interleaved Gradient Noise dither in `[-1.0/255.0, +1.0/255.0)`
+/// to eliminate concentric 8-bit OLED banding on dark gradients.
+#[inline]
+fn ign_dither(x: u32, y: u32) -> f32 {
+    let n = (52.9829189_f32
+        * (0.06711056_f32 * x as f32 + 0.00583715_f32 * y as f32).fract())
+    .fract();
+    (n - 0.5) * (2.0 / 255.0)
 }
 
 fn cached_mesh_handle(base: Color, phase: f32, intensity: f32, bass: f32) -> Handle {
@@ -171,10 +198,12 @@ fn render_mesh_texture(base_color: Color, phase: f32, intensity: f32, bass_energ
     let boost = 1.0 + bass_energy * 0.40;
     let alpha_scale = intensity * (0.28 + bass_energy * 0.14);
 
-    let c_main = shift_hue(base_color, 0.0, 1.25, 1.15);
-    let c_warm = shift_hue(base_color, 42.0, 1.35, 1.05);
-    let c_cool = shift_hue(base_color, -48.0, 1.20, 0.95);
-    let c_comp = shift_hue(base_color, 138.0, 0.92, 0.80);
+    // Smooth analogous cinema harmony across ~±56° so warm red/orange covers stay rich
+    // instead of shifting through olive/cyan mud; neutral covers remain safeguarded in `shift_hue`.
+    let c_main = shift_hue(base_color, 0.0, 1.22, 1.16);
+    let c_warm = shift_hue(base_color, 26.0, 1.28, 1.08);
+    let c_cool = shift_hue(base_color, -32.0, 1.18, 0.96);
+    let c_depth = shift_hue(base_color, -56.0, 1.05, 0.78);
 
     // (cx_norm, cy_norm, radius_norm, color, peak_alpha) in aspect-corrected space
     let orbs: [(f32, f32, f32, Color, f32); 4] = [
@@ -202,9 +231,9 @@ fn render_mesh_texture(base_color: Color, phase: f32, intensity: f32, bass_energ
         (
             0.34 + 0.18 * (phase * 0.13 + 4.7).cos(),
             0.78 + 0.14 * (phase * 0.24 + 1.1).sin(),
-            0.48 * boost,
-            c_comp,
-            (alpha_scale * 0.58).clamp(0.0, 0.36),
+            0.50 * boost,
+            c_depth,
+            (alpha_scale * 0.60).clamp(0.0, 0.38),
         ),
     ];
 
@@ -232,7 +261,7 @@ fn render_mesh_texture(base_color: Color, phase: f32, intensity: f32, bass_energ
                 if d2 >= 1.0 {
                     continue;
                 }
-                // Smooth C1-continuous radial falloff (no exp() overhead, zero banding)
+                // Smooth C1-continuous radial falloff
                 let falloff = 1.0 - d2;
                 let a = peak_a * falloff * falloff;
                 let inv = 1.0 - a;
@@ -243,12 +272,13 @@ fn render_mesh_texture(base_color: Color, phase: f32, intensity: f32, bass_energ
             }
 
             let idx = ((y * W + x) * 4) as usize;
-            if pa > 0.002 {
+            if pa > 0.001 {
                 let inv_a = 1.0 / pa;
-                rgba[idx] = q8(pr * inv_a);
-                rgba[idx + 1] = q8(pg * inv_a);
-                rgba[idx + 2] = q8(pb * inv_a);
-                rgba[idx + 3] = q8(pa);
+                let d = ign_dither(x, y);
+                rgba[idx] = q8(pr * inv_a + d);
+                rgba[idx + 1] = q8(pg * inv_a + d);
+                rgba[idx + 2] = q8(pb * inv_a + d);
+                rgba[idx + 3] = q8(pa + d);
             }
         }
     }
@@ -258,34 +288,40 @@ fn render_mesh_texture(base_color: Color, phase: f32, intensity: f32, bass_energ
 
 fn render_aura_texture(color: Color, bass_energy: f32, intensity: f32) -> Handle {
     const S: u32 = 64;
-    let peak_a = (intensity * (0.14 + bass_energy * 0.36)).clamp(0.0, 0.56);
+    let peak_a = (intensity * (0.28 + bass_energy * 0.40)).clamp(0.0, 0.72);
     if peak_a <= 0.004 {
         return Handle::from_rgba(S, S, vec![0u8; (S * S * 4) as usize]);
     }
 
     let vivid = shift_hue(color, 0.0, 1.32, 1.25);
-    let r_byte = q8(vivid.r);
-    let g_byte = q8(vivid.g);
-    let b_byte = q8(vivid.b);
-    let pulse_r = (0.80 + bass_energy * 0.20).clamp(0.5, 1.0);
-    let inv_r2 = 1.0 / (pulse_r * pulse_r);
+    // Broad Gaussian profile so the glow visibly extends beyond cover edges even when idle,
+    // blooming richly outward with bass while smoothly fading to 0 at r = 1.0 (no quad seam).
+    let sigma = (0.52 + bass_energy * 0.18).clamp(0.40, 0.78);
+    let inv_2sigma2 = 1.0 / (2.0 * sigma * sigma);
 
     let mut rgba = vec![0u8; (S * S * 4) as usize];
     for y in 0..S {
         let dy = ((y as f32 + 0.5) / S as f32) * 2.0 - 1.0;
         for x in 0..S {
             let dx = ((x as f32 + 0.5) / S as f32) * 2.0 - 1.0;
-            let d2 = (dx * dx + dy * dy) * inv_r2;
-            if d2 >= 1.0 {
+            let r2 = dx * dx + dy * dy;
+            if r2 >= 1.0 {
                 continue;
             }
-            let falloff = 1.0 - d2;
-            let a = peak_a * falloff * falloff;
+            let r = r2.sqrt();
+            let gauss = (-r2 * inv_2sigma2).exp();
+            let edge_t = ((1.0 - r) / 0.45).clamp(0.0, 1.0);
+            let edge_win = edge_t * edge_t * (3.0 - 2.0 * edge_t);
+            let a = peak_a * gauss * edge_win;
+            if a <= 0.001 {
+                continue;
+            }
+            let d = ign_dither(x, y);
             let idx = ((y * S + x) * 4) as usize;
-            rgba[idx] = r_byte;
-            rgba[idx + 1] = g_byte;
-            rgba[idx + 2] = b_byte;
-            rgba[idx + 3] = q8(a);
+            rgba[idx] = q8(vivid.r + d);
+            rgba[idx + 1] = q8(vivid.g + d);
+            rgba[idx + 2] = q8(vivid.b + d);
+            rgba[idx + 3] = q8(a + d);
         }
     }
 

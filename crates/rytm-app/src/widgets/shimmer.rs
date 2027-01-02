@@ -1,5 +1,5 @@
 use iced::mouse;
-use iced::widget::canvas::{self, Canvas, Geometry, Path};
+use iced::widget::canvas::{self, Canvas, Geometry, Path, gradient};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 /// Smooth animated skeleton shimmer placeholder shown while album cover artwork loads.
@@ -8,6 +8,7 @@ pub struct ShimmerBox {
     height: f32,
     radius: f32,
     phase: f32,
+    animated: bool,
 }
 
 impl ShimmerBox {
@@ -17,7 +18,13 @@ impl ShimmerBox {
             height,
             radius,
             phase,
+            animated: true,
         }
+    }
+
+    pub fn animated(mut self, animated: bool) -> Self {
+        self.animated = animated;
+        self
     }
 
     pub fn view<Message: 'static>(self) -> Element<'static, Message> {
@@ -48,31 +55,34 @@ impl<Message> canvas::Program<Message> for ShimmerBox {
         let base = Path::rounded_rectangle(Point::ORIGIN, Size::new(w, h), self.radius.into());
         frame.fill(&base, Color::from_rgba(1.0, 1.0, 1.0, 0.055));
 
-        // Gentle breathing shimmer glow wave
-        let pulse = ((self.phase * 1.9).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-        let sheen = Path::rounded_rectangle(
-            Point::ORIGIN,
-            Size::new(w, h),
-            self.radius.into(),
-        );
-        frame.fill(
-            &sheen,
-            Color::from_rgba(1.0, 1.0, 1.0, 0.015 + pulse * 0.045),
-        );
+        if self.animated {
+            // Position-derived phase offset so grids ripple as a fluid wave instead of lockstep.
+            let local_phase = self.phase + bounds.x * 0.0022 + bounds.y * 0.0011;
 
-        // Subtle sweeping vertical highlight stripe clipped gently within card padding
-        let band_w = (w * 0.34).max(24.0);
-        let sweep_t = (self.phase * 0.65).fract();
-        let x = -band_w + sweep_t * (w + band_w * 2.0);
-        let clamped_x = x.max(2.0);
-        let clamped_w = ((x + band_w).min(w - 2.0) - clamped_x).max(0.0);
-        if clamped_w > 2.0 {
-            let stripe = Path::rounded_rectangle(
-                Point::new(clamped_x, 2.0),
-                Size::new(clamped_w, (h - 4.0).max(1.0)),
-                self.radius.min(clamped_w * 0.5).into(),
+            // Gentle breathing sheen modulated per card
+            let pulse = ((local_phase * 1.7).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            frame.fill(
+                &base,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.008 + pulse * 0.024),
             );
-            frame.fill(&stripe, Color::from_rgba(1.0, 1.0, 1.0, 0.035));
+
+            // Feathered diagonal highlight sweeping seamlessly inside the card's rounded bounds
+            let band_half = (w.max(h) * 0.36).max(28.0);
+            let tilt_y = band_half * 0.38;
+            let travel = w + h * 0.38 + band_half * 2.0;
+            let sweep_t = (local_phase * 0.62).rem_euclid(1.0);
+            let cx = -band_half + sweep_t * travel - h * 0.19;
+            let cy = h * 0.5;
+            let grad = gradient::Linear::new(
+                Point::new(cx - band_half, cy - tilt_y),
+                Point::new(cx + band_half, cy + tilt_y),
+            )
+            .add_stop(0.0, Color::from_rgba(1.0, 1.0, 1.0, 0.0))
+            .add_stop(0.28, Color::from_rgba(1.0, 1.0, 1.0, 0.032))
+            .add_stop(0.50, Color::from_rgba(1.0, 1.0, 1.0, 0.095))
+            .add_stop(0.72, Color::from_rgba(1.0, 1.0, 1.0, 0.032))
+            .add_stop(1.0, Color::from_rgba(1.0, 1.0, 1.0, 0.0));
+            frame.fill(&base, grad);
         }
 
         // Subtle inner vinyl ring hint (only on roughly square artwork placeholders)

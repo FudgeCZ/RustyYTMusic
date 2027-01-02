@@ -42,11 +42,15 @@ pub struct AnimState {
     /// `1.0 -> 0.0` play/pause button bounce pulse
     pub play_pulse_t: f32,
 
-    /// `0.0 -> 1.0` toast slide-up entrance
+    /// `0.0 -> 1.0` toast slide-up entrance & smooth exit fade
     pub toast_t: f32,
+    pub toast_dismissing: bool,
 
     /// `0.0 -> 1.0` modal/popover entrance glide
     pub popover_t: f32,
+
+    /// Last stepped motion preset (drives easing curves so `Lush` overshoot matches `MotionPreview`)
+    pub last_preset: MotionPreset,
 
     /// `0.0 ..= 1.0` looping cycle clock for the Settings → Animations visual preview
     pub demo_t: f32,
@@ -84,7 +88,9 @@ impl Default for AnimState {
             like_pulse_t: 0.0,
             play_pulse_t: 0.0,
             toast_t: 0.0,
+            toast_dismissing: false,
             popover_t: 0.0,
+            last_preset: MotionPreset::Snappy,
             demo_t: 0.0,
             lyrics_scroll_y: 0.0,
             lyrics_scroll_vel: 0.0,
@@ -110,6 +116,7 @@ impl AnimState {
             || self.like_pulse_t > 0.005
             || self.play_pulse_t > 0.005
             || (self.toast_t > 0.0 && self.toast_t < 0.997)
+            || (self.toast_dismissing && self.toast_t > 0.0)
             || (self.popover_t > 0.0 && self.popover_t < 0.997)
             || self.lyrics_scroll_active
             || self.lyrics_settle_frames > 0
@@ -125,8 +132,16 @@ impl AnimState {
         self.track_change_t = 1.0;
         self.like_pulse_t = 0.0;
         self.play_pulse_t = 0.0;
-        self.toast_t = if self.toast_t > 0.0 { 1.0 } else { 0.0 };
+        self.toast_t = if self.toast_dismissing {
+            0.0
+        } else if self.toast_t > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        self.toast_dismissing = false;
         self.popover_t = if self.popover_t > 0.0 { 1.0 } else { 0.0 };
+        self.bass_energy = 0.0;
         self.lyrics_scroll_y = self.lyrics_scroll_target_y;
         self.lyrics_scroll_vel = 0.0;
         self.lyrics_scroll_active = false;
@@ -154,7 +169,34 @@ impl AnimState {
     }
 
     pub fn trigger_toast_enter(&mut self, animations_enabled: bool) {
+        self.toast_dismissing = false;
         self.toast_t = if animations_enabled { 0.01 } else { 1.0 };
+    }
+
+    #[allow(dead_code)]
+    pub fn trigger_toast_exit(&mut self, animations_enabled: bool) {
+        if !animations_enabled || self.toast_t <= 0.001 {
+            self.toast_t = 0.0;
+            self.toast_dismissing = false;
+        } else {
+            self.toast_dismissing = true;
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_toast_visible(&self) -> bool {
+        self.toast_t > 0.001
+    }
+
+    #[allow(dead_code)]
+    pub fn toast_opacity(&self) -> f32 {
+        self.eased_toast().clamp(0.0, 1.0)
+    }
+
+    #[allow(dead_code)]
+    pub fn toast_opacity_for_remaining(&self, remaining_secs: f32) -> f32 {
+        let fade_out = (remaining_secs / 0.35).clamp(0.0, 1.0);
+        self.toast_opacity() * fade_out
     }
 
     pub fn trigger_popover_enter(&mut self, animations_enabled: bool) {
@@ -199,23 +241,19 @@ impl AnimState {
     }
 
     pub fn eased_route_enter(&self) -> f32 {
-        let t = self.route_enter_t.clamp(0.0, 1.0);
-        1.0 - (1.0 - t).powi(3)
+        ease_out_preset(self.route_enter_t, self.last_preset)
     }
 
     pub fn eased_track_change(&self) -> f32 {
-        let t = self.track_change_t.clamp(0.0, 1.0);
-        1.0 - (1.0 - t).powi(3)
+        ease_out_preset(self.track_change_t, self.last_preset)
     }
 
     pub fn eased_toast(&self) -> f32 {
-        let t = self.toast_t.clamp(0.0, 1.0);
-        1.0 - (1.0 - t).powi(3)
+        ease_out_preset(self.toast_t, self.last_preset)
     }
 
     pub fn eased_popover(&self) -> f32 {
-        let t = self.popover_t.clamp(0.0, 1.0);
-        1.0 - (1.0 - t).powi(3)
+        ease_out_preset(self.popover_t, self.last_preset)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -230,12 +268,15 @@ impl AnimState {
         lyrics_spring_speed: f32,
         lyrics_crossfade_enabled: bool,
     ) {
+        self.last_preset = preset;
         if !enabled {
             self.snap_all();
             return;
         }
+        // Clamp raw frame delta BEFORE applying speed multipliers so Crisp + 2x stays framerate-independent.
+        let base_dt = dt_secs.clamp(0.001, 0.05);
         let spd = (speed * preset.speed_mult()).clamp(0.35, 3.0);
-        let dt = (dt_secs * spd).clamp(0.001, 0.05);
+        let dt = base_dt * spd;
 
         // Smooth exponential damping for silky Now Playing sheet open/close (~260ms on Snappy)
         let k_slide = 1.0 - (-10.8 * dt).exp();
@@ -252,7 +293,7 @@ impl AnimState {
         }
 
         // Smooth contiguous buffer/preload bar glide
-        let k_buf = 1.0 - (-9.5 * dt_secs.clamp(0.001, 0.06)).exp();
+        let k_buf = 1.0 - (-9.5 * base_dt).exp();
         self.buffer_display_ratio += (self.buffer_target_ratio - self.buffer_display_ratio) * k_buf;
         if (self.buffer_display_ratio - self.buffer_target_ratio).abs() <= 0.002 {
             self.buffer_display_ratio = self.buffer_target_ratio;
@@ -271,7 +312,13 @@ impl AnimState {
         if self.play_pulse_t > 0.0 {
             self.play_pulse_t = (self.play_pulse_t - dt / 0.22).max(0.0);
         }
-        if self.toast_t > 0.0 && self.toast_t < 1.0 {
+        if self.toast_dismissing {
+            self.toast_t = (self.toast_t - dt / 0.18).max(0.0);
+            if self.toast_t <= 0.001 {
+                self.toast_t = 0.0;
+                self.toast_dismissing = false;
+            }
+        } else if self.toast_t > 0.0 && self.toast_t < 1.0 {
             self.toast_t = (self.toast_t + dt / 0.24).min(1.0);
         }
         if self.popover_t > 0.0 && self.popover_t < 1.0 {
@@ -327,13 +374,13 @@ impl AnimState {
         }
 
         // Advance Settings demo clock & live visual phases
-        self.demo_t = (self.demo_t + dt_secs.clamp(0.001, 0.06) * 0.42) % 1.0;
+        self.demo_t = (self.demo_t + base_dt * 0.42) % 1.0;
         if playing {
-            self.phase = (self.phase + dt_secs.clamp(0.001, 0.06)) % 1000.0;
-            self.mesh_phase = (self.mesh_phase + dt_secs.clamp(0.001, 0.06) * 0.85) % 10000.0;
+            self.phase = (self.phase + base_dt) % 1000.0;
+            self.mesh_phase = (self.mesh_phase + base_dt * 0.85) % 10000.0;
         } else {
-            self.phase = (self.phase + dt_secs.clamp(0.001, 0.06) * 0.65) % 1000.0;
-            self.mesh_phase = (self.mesh_phase + dt_secs.clamp(0.001, 0.06) * 0.14) % 10000.0;
+            self.phase = (self.phase + base_dt * 0.65) % 1000.0;
+            self.mesh_phase = (self.mesh_phase + base_dt * 0.14) % 10000.0;
         }
     }
 
@@ -351,16 +398,31 @@ impl AnimState {
         }
     }
 
-    /// Gentle cubic ease-out value for Now Playing sheet open/close.
+    /// Preset-aware ease-out curve for Now Playing sheet open/close (matches `MotionPreview`).
     pub fn eased_np_open(&self) -> f32 {
-        let t = self.now_playing_open_t.clamp(0.0, 1.0);
-        1.0 - (1.0 - t).powi(3)
+        ease_out_preset(self.now_playing_open_t, self.last_preset)
     }
 
     /// Subtle breathing glow factor (0.0 ..= 1.0) while music is playing.
-    #[allow(dead_code)]
     pub fn breathe(&self) -> f32 {
         (self.phase * 1.4).sin() * 0.5 + 0.5
+    }
+}
+
+/// Shared preset easing curve matching `widgets/motion_preview.rs`:
+/// - `Crisp`: quartic ease-out
+/// - `Snappy`: cubic ease-out
+/// - `Lush`: gentle spring overshoot (`<= 1.12`) settling cleanly to `1.0`
+pub fn ease_out_preset(t: f32, preset: MotionPreset) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    match preset {
+        MotionPreset::Crisp => 1.0 - (1.0 - x).powi(4),
+        MotionPreset::Snappy => 1.0 - (1.0 - x).powi(3),
+        MotionPreset::Lush => {
+            let c1 = 1.25_f32;
+            let c3 = c1 + 1.0;
+            (1.0 + c3 * (x - 1.0).powi(3) + c1 * (x - 1.0).powi(2)).clamp(0.0, 1.12)
+        }
     }
 }
 
@@ -375,4 +437,48 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
         a.g + (b.g - a.g) * t,
         a.b + (b.b - a.b) * t,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_easing_curves_match_preview_character() {
+        assert!(ease_out_preset(0.3, MotionPreset::Crisp) > ease_out_preset(0.3, MotionPreset::Snappy));
+        let lush_peak = (0..=100)
+            .map(|i| ease_out_preset(i as f32 / 100.0, MotionPreset::Lush))
+            .fold(0.0_f32, f32::max);
+        assert!(lush_peak > 1.02 && lush_peak <= 1.12, "unexpected lush peak {lush_peak}");
+        assert!((ease_out_preset(1.0, MotionPreset::Lush) - 1.0).abs() < 1e-5);
+        assert!((ease_out_preset(0.0, MotionPreset::Lush) - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dt_clamp_precedes_speed_multiplier() {
+        let mut a = AnimState::default();
+        a.trigger_route_enter(true);
+        // 30fps (0.033s) with Crisp (1.45x) and speed 2.0x => dt = 0.033 * 2.9 = 0.0957s (NOT clamped to 0.05s)
+        a.step(0.033, 2.0, MotionPreset::Crisp, true, false, false, 1.0, true);
+        let expected_min = 0.0957 / 0.24 - 0.01;
+        assert!(a.route_enter_t >= expected_min, "route_enter_t={} < {}", a.route_enter_t, expected_min);
+    }
+
+    #[test]
+    fn toast_exit_and_snap_all_complete() {
+        let mut a = AnimState::default();
+        a.trigger_toast_enter(true);
+        assert!(a.is_toast_visible());
+        a.snap_all();
+        assert!((a.toast_t - 1.0).abs() < 1e-5);
+        assert!((a.toast_opacity_for_remaining(0.175) - 0.5).abs() < 0.02);
+
+        a.trigger_toast_exit(true);
+        assert!(a.is_transitioning());
+        for _ in 0..20 {
+            a.step(0.03, 1.0, MotionPreset::Snappy, true, false, false, 1.0, true);
+        }
+        assert!(!a.is_toast_visible());
+        assert!(!a.toast_dismissing);
+    }
 }

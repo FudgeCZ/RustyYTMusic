@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const SPECTRUM_BANDS: usize = 24;
-pub const FFT_SIZE: usize = 512;
+pub const FFT_SIZE: usize = 2048;
 
 /// Lock-free shared snapshot of the latest 24-band audio spectrum (0.0 ..= 1.0 per band).
 pub struct SharedSpectrum {
@@ -24,24 +24,46 @@ impl SharedSpectrum {
 
     pub fn store(&self, levels: &[f32; SPECTRUM_BANDS]) {
         for (dst, &val) in self.bands.iter().zip(levels.iter()) {
-            dst.store(val.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+            let clean = if val.is_finite() {
+                val.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            dst.store(clean.to_bits(), Ordering::Relaxed);
         }
     }
 
     pub fn snapshot(&self) -> [f32; SPECTRUM_BANDS] {
-        std::array::from_fn(|i| f32::from_bits(self.bands[i].load(Ordering::Relaxed)))
+        std::array::from_fn(|i| {
+            let v = f32::from_bits(self.bands[i].load(Ordering::Relaxed));
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        })
     }
 
     pub fn decay_toward_zero(&self, factor: f32) {
+        let f = if factor.is_finite() {
+            factor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         for slot in &self.bands {
-            let v = f32::from_bits(slot.load(Ordering::Relaxed)) * factor;
-            let next = if v < 0.004 { 0.0 } else { v };
+            let raw = f32::from_bits(slot.load(Ordering::Relaxed));
+            let v = if raw.is_finite() { raw * f } else { 0.0 };
+            let next = if v < 0.004 || !v.is_finite() {
+                0.0
+            } else {
+                v.clamp(0.0, 1.0)
+            };
             slot.store(next.to_bits(), Ordering::Relaxed);
         }
     }
 }
 
-/// Pure-Rust Hann-windowed 512-point radix-2 FFT analyzer mapping PCM mono samples
+/// Pure-Rust Hann-windowed 2048-point radix-2 FFT analyzer mapping PCM mono samples
 /// into 24 logarithmically spaced perceptual bands with smooth attack/release ballistics.
 pub struct SpectrumAnalyzer {
     sample_rate: f32,
@@ -80,12 +102,15 @@ impl SpectrumAnalyzer {
             (lo_c, hi_c)
         });
 
+        // Guarantee at least 50% Hann overlap (`hop_size <= FFT_SIZE / 2`) so no transients are skipped.
+        let hop_size = ((sr * 0.022) as usize).clamp(128, FFT_SIZE / 2);
+
         Self {
             sample_rate: sr,
             ring: [0.0; FFT_SIZE],
             write_pos: 0,
             samples_since_fft: 0,
-            hop_size: ((sr * 0.022) as usize).clamp(256, 2048), // ~45 updates/sec
+            hop_size,
             window,
             band_edges,
             smoothed: [0.0; SPECTRUM_BANDS],
@@ -100,8 +125,18 @@ impl SpectrumAnalyzer {
         let mut updated = false;
         let mut idx = 0;
         while idx + 1 < interleaved.len() {
-            let mono = (interleaved[idx] + interleaved[idx + 1]) * 0.5;
-            self.ring[self.write_pos] = mono;
+            let l = if interleaved[idx].is_finite() {
+                interleaved[idx]
+            } else {
+                0.0
+            };
+            let r = if interleaved[idx + 1].is_finite() {
+                interleaved[idx + 1]
+            } else {
+                0.0
+            };
+            let mono = (l + r) * 0.5;
+            self.ring[self.write_pos] = if mono.is_finite() { mono } else { 0.0 };
             self.write_pos = (self.write_pos + 1) % FFT_SIZE;
             self.samples_since_fft += 1;
             idx += 2;
@@ -118,6 +153,10 @@ impl SpectrumAnalyzer {
         self.sample_rate
     }
 
+    pub fn hop_size(&self) -> usize {
+        self.hop_size
+    }
+
     pub fn reset(&mut self) {
         self.ring.fill(0.0);
         self.write_pos = 0;
@@ -129,7 +168,12 @@ impl SpectrumAnalyzer {
         // Load ring buffer in chronological order and apply Hann window.
         for i in 0..FFT_SIZE {
             let src = (self.write_pos + i) % FFT_SIZE;
-            self.re[i] = self.ring[src] * self.window[i];
+            let sample = self.ring[src];
+            self.re[i] = if sample.is_finite() {
+                sample * self.window[i]
+            } else {
+                0.0
+            };
             self.im[i] = 0.0;
         }
 
@@ -145,10 +189,13 @@ impl SpectrumAnalyzer {
             for k in lo..hi {
                 let re = self.re[k] * norm;
                 let im = self.im[k] * norm;
-                sum_sq += re * re + im * im;
+                let mag_sq = re * re + im * im;
+                if mag_sq.is_finite() {
+                    sum_sq += mag_sq;
+                }
                 count += 1;
             }
-            let rms = if count > 0 {
+            let rms = if count > 0 && sum_sq.is_finite() {
                 (sum_sq / count as f32).sqrt()
             } else {
                 0.0
@@ -156,16 +203,29 @@ impl SpectrumAnalyzer {
 
             // Gentle perceptual high-frequency tilt so treble stays expressive.
             let tilt_db = (b as f32 / (SPECTRUM_BANDS - 1) as f32) * 7.5;
-            let db = 20.0 * (rms + 1e-6).log10() + tilt_db;
+            let db = 20.0 * (rms.max(0.0) + 1e-6).log10() + tilt_db;
             // Map [-54 dB .. -6 dB] -> [0.0 .. 1.0]
-            let target = ((db + 54.0) / 48.0).clamp(0.0, 1.0);
+            let target = if db.is_finite() {
+                ((db + 54.0) / 48.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
 
             // Fast attack for crisp transients, smooth exponential release.
-            let prev = self.smoothed[b];
-            self.smoothed[b] = if target > prev {
+            let prev = if self.smoothed[b].is_finite() {
+                self.smoothed[b].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let next = if target > prev {
                 prev + (target - prev) * 0.68
             } else {
                 prev * 0.78 + target * 0.22
+            };
+            self.smoothed[b] = if next.is_finite() {
+                next.clamp(0.0, 1.0)
+            } else {
+                0.0
             };
         }
     }
@@ -235,50 +295,76 @@ mod tests {
         out
     }
 
+    fn peak_band(levels: &[f32; SPECTRUM_BANDS]) -> usize {
+        levels
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+            .unwrap()
+            .0
+    }
+
     #[test]
     fn silence_stays_zero() {
         let mut an = SpectrumAnalyzer::new(48_000);
-        let silence = vec![0.0f32; 4096];
+        let silence = vec![0.0f32; 8192];
         let res = an.push_stereo(&silence).expect("should emit at least one frame");
         assert!(res.iter().all(|&v| v < 0.01));
     }
 
     #[test]
+    fn fft_size_and_hop_overlap() {
+        assert_eq!(FFT_SIZE, 2048);
+        for sr in [8_000, 44_100, 48_000, 96_000, 192_000] {
+            let an = SpectrumAnalyzer::new(sr);
+            assert!(an.hop_size() <= FFT_SIZE / 2);
+        }
+    }
+
+    #[test]
     fn bass_and_treble_land_in_distinct_bands() {
+        let mut sub_an = SpectrumAnalyzer::new(48_000);
+        let sub_levels = sub_an.push_stereo(&sine_stereo(55.0, 48_000, 4096)).unwrap();
+        let sub_peak = peak_band(&sub_levels);
+
         let mut bass_an = SpectrumAnalyzer::new(48_000);
-        let bass = sine_stereo(120.0, 48_000, 4096);
-        let bass_levels = bass_an.push_stereo(&bass).unwrap();
-        let bass_peak_idx = bass_levels
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .unwrap()
-            .0;
-        assert!(bass_peak_idx <= 6, "expected low band peak, got {bass_peak_idx}");
+        let bass_levels = bass_an.push_stereo(&sine_stereo(150.0, 48_000, 4096)).unwrap();
+        let bass_peak = peak_band(&bass_levels);
+        assert!(sub_peak < bass_peak, "expected sub ({sub_peak}) < bass ({bass_peak})");
+        assert!(bass_peak <= 7, "expected low band peak, got {bass_peak}");
 
         let mut treble_an = SpectrumAnalyzer::new(48_000);
-        let treble = sine_stereo(4_500.0, 48_000, 4096);
-        let treble_levels = treble_an.push_stereo(&treble).unwrap();
-        let treble_peak_idx = treble_levels
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .unwrap()
-            .0;
+        let treble_levels = treble_an.push_stereo(&sine_stereo(4_500.0, 48_000, 4096)).unwrap();
+        let treble_peak = peak_band(&treble_levels);
         assert!(
-            treble_peak_idx >= 14,
-            "expected high band peak, got {treble_peak_idx}"
+            treble_peak >= 14,
+            "expected high band peak, got {treble_peak}"
         );
     }
 
     #[test]
-    fn shared_spectrum_roundtrip_and_decay() {
+    fn shared_spectrum_roundtrip_and_nan_guards() {
         let shared = SharedSpectrum::new();
         let mut src = [0.0f32; SPECTRUM_BANDS];
         src[3] = 0.8;
+        src[4] = f32::NAN;
+        src[5] = f32::INFINITY;
         shared.store(&src);
-        assert!((shared.snapshot()[3] - 0.8).abs() < 1e-5);
+        let snap = shared.snapshot();
+        assert!((snap[3] - 0.8).abs() < 1e-5);
+        assert_eq!(snap[4], 0.0);
+        assert_eq!(snap[5], 0.0);
         shared.decay_toward_zero(0.5);
         assert!((shared.snapshot()[3] - 0.4).abs() < 1e-5);
+        shared.decay_toward_zero(f32::NAN);
+        assert!(shared.snapshot().iter().all(|&v| v == 0.0));
+
+        let mut an = SpectrumAnalyzer::new(48_000);
+        let poisoned = vec![f32::NAN; 4096];
+        let out = an.push_stereo(&poisoned).unwrap();
+        assert!(out.iter().all(|&v| v.is_finite() && v >= 0.0 && v <= 1.0));
+        let clean = an.push_stereo(&sine_stereo(440.0, 48_000, 4096)).unwrap();
+        assert!(clean.iter().all(|&v| v.is_finite()));
+        assert!(clean.iter().any(|&v| v > 0.1));
     }
 }
